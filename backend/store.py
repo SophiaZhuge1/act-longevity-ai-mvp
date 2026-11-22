@@ -29,29 +29,47 @@ class Store:
     def __init__(self) -> None:
         self.mongo = None
         self.db = None
-        uri = os.getenv("MONGODB_URI")
+        uri = os.getenv("MONGODB_URI", "").strip()
         require_mongodb = os.getenv("REQUIRE_MONGODB", "false").lower() == "true"
         if uri:
+            client = None
             try:
                 from pymongo import MongoClient
 
-                client = MongoClient(uri, serverSelectionTimeoutMS=2500)
+                client = MongoClient(uri, serverSelectionTimeoutMS=5000)
                 client.admin.command("ping")
-                self.mongo = client
-                self.db = client[os.getenv("MONGODB_DB", "longevity_app")]
-                self.db.members.create_index("email_hash", unique=True)
-                self.db.users.create_index([("member_id", 1), ("created_at", 1)])
+                database = client[os.getenv("MONGODB_DB", "longevity_app")]
+                database.members.create_index("email_hash", unique=True)
+                database.users.create_index([("member_id", 1), ("created_at", 1)])
             except Exception as exc:
+                if client is not None:
+                    client.close()
                 if require_mongodb:
-                    raise RuntimeError("MongoDB is required but the connection failed.") from exc
-                print(f"MongoDB unavailable, using local JSON store: {exc}")
+                    raise RuntimeError(f"MongoDB setup failed ({type(exc).__name__}). Check the connection and database permissions.") from None
+                print(f"MongoDB setup failed ({type(exc).__name__}). Using local JSON storage.")
+            else:
+                self.mongo = client
+                self.db = database
         elif require_mongodb:
             raise RuntimeError("MONGODB_URI must be configured when REQUIRE_MONGODB=true.")
-        if not LOCAL_DB.exists():
+        if self.db is None and not LOCAL_DB.exists():
             LOCAL_DB.write_text(json.dumps({"users": [], "vectors": [], "chat": [], "waitlist": [], "analytics": [], "members": []}, indent=2), encoding="utf-8")
 
     def storage_backend(self) -> str:
         return "mongodb" if self.db is not None else "local"
+
+    def storage_ready(self) -> bool:
+        if self.mongo is None:
+            return True
+        from pymongo import timeout
+        from pymongo.errors import PyMongoError
+
+        try:
+            with timeout(2):
+                self.mongo.admin.command("ping")
+        except PyMongoError:
+            return False
+        return True
 
     def create_user_record(self, profile: dict, answers: dict, scores: dict, ai_result: dict, consent: dict | None = None, waitlist: dict | None = None, member_access: dict | None = None) -> dict:
         user_id = f"U-{uuid.uuid4().hex[:8]}"
@@ -125,11 +143,13 @@ class Store:
                 "significant_clinical_risks": [item.get("title") for item in ai_result.get("clinical_risks", []) if item.get("significant")],
             },
         }
-        analytics_record = anonymised_analytics_record(user_id, profile, answers, scores, ai_result, now)
+        analytics_record = None
+        if consent.get("analytics") is True:
+            analytics_record = anonymised_analytics_record(user_id, profile, answers, scores, ai_result, now)
         if self.db is not None:
             self.db.users.replace_one({"user_id": user_id}, record, upsert=True)
             self.db.vector_documents.replace_one({"vector_id": vector_record["vector_id"]}, vector_record, upsert=True)
-            if consent.get("analytics") is True:
+            if analytics_record is not None:
                 self.db.population_analytics.replace_one({"analytics_id": analytics_record["analytics_id"]}, analytics_record, upsert=True)
             if waitlist.get("join") is True:
                 self.db.waitlist.replace_one({"user_id": user_id}, waitlist_record(user_id, profile, waitlist, now), upsert=True)
@@ -143,7 +163,7 @@ class Store:
             data.setdefault("members", [])
             data["users"] = [x for x in data["users"] if x["user_id"] != user_id] + [record]
             data["vectors"] = [x for x in data["vectors"] if x["vector_id"] != vector_record["vector_id"]] + [vector_record]
-            if consent.get("analytics") is True:
+            if analytics_record is not None:
                 data["analytics"] = [x for x in data["analytics"] if x["analytics_id"] != analytics_record["analytics_id"]] + [analytics_record]
             if waitlist.get("join") is True:
                 data["waitlist"] = [x for x in data["waitlist"] if x["user_id"] != user_id] + [waitlist_record(user_id, profile, waitlist, now)]
@@ -302,8 +322,10 @@ def age_band_from_dob(dob: str) -> str:
 
 
 def anonymised_analytics_record(user_id: str, profile: dict, answers: dict, scores: dict, ai_result: dict, created_at: str) -> dict:
-    source = f"{user_id}:{profile.get('postcode') or answers.get('postcode') or ''}"
-    outcode = (profile.get("postcode") or answers.get("postcode") or "").split()[0].upper()
+    postcode = profile.get("postcode") or answers.get("postcode") or ""
+    source = f"{user_id}:{postcode}"
+    postcode_parts = postcode.split(maxsplit=1)
+    outcode = postcode_parts[0].upper() if postcode_parts else ""
     return {
         "analytics_id": f"A-{uuid.uuid5(uuid.NAMESPACE_URL, source).hex[:12]}",
         "age_band": age_band_from_dob(profile.get("dob") or answers.get("dob", "")),

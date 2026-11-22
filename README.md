@@ -199,17 +199,9 @@ The report page will show whether the email was sent or whether SMTP still needs
 
 ## Deploy To Render
 
-The repository includes `render.yaml`, which builds the React app and serves it with the Python backend as one free Render web service.
-
-1. Push the current branch to GitHub.
-2. In MongoDB Atlas, create a database user and copy the `mongodb+srv://...` application connection string. Add network access for Render. Free Render services do not have a fixed outbound IP, so a test setup may need `0.0.0.0/0`; use a strong database password and restrict this for production.
-3. In Render, choose **New > Blueprint**, connect this repository and approve the service.
-4. Enter the prompted secret values: `MONGODB_URI`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, and `OPENAI_API_KEY`.
-5. Wait for `/api/health` to report `{"ok": true, "database": "mongodb"}`.
-
-The hosted service requires MongoDB and will stop during startup if the database is unavailable, preventing health records from silently being written to Render's temporary filesystem. SMTP and OpenAI can be left blank for an initial assessment-only test, but reports will not be emailed and Ask ACT will remain unavailable.
-
-Render's free service may sleep while idle, so the first visit after a period of inactivity can take longer. It is suitable for testing, not a clinical production launch.
+See [the hosted test deployment guide](DEPLOYMENT.md#hosted-act-longevity-ai-mvp-test-deployment)
+for the Atlas secret, network allowlist, and persistence check. The Render Blueprint
+requires MongoDB and serves the React frontend and Python API from the same URL.
 
 ## Common Local Issues
 

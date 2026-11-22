@@ -38,8 +38,11 @@ RATE_LIMIT_LOCK = Lock()
 class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/health":
+            self._send_health()
+            return
         if parsed.path.startswith("/api/"):
-            self.send_response(200 if parsed.path == "/api/health" else 404)
+            self.send_response(404)
             self.send_header("Content-Type", "application/json")
             self._send_security_headers()
             self.end_headers()
@@ -52,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
-            self._send({"ok": True, "database": store.storage_backend()})
+            self._send_health()
             return
         if parsed.path == "/api/questions":
             self._send({"questions": enrich_questions(QUESTIONS)})
@@ -177,6 +180,10 @@ class Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-Admin-Key", "")
         return bool(expected and secrets.compare_digest(supplied, expected))
 
+    def _send_health(self):
+        ready = store.storage_ready()
+        self._send({"ok": ready, "database": store.storage_backend()}, status=200 if ready else 503)
+
     def _send(self, data: dict, status: int = 200):
         body = b"" if status == 204 else json.dumps(data).encode("utf-8")
         self.send_response(status)
@@ -190,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self._send_security_headers()
         self.end_headers()
-        if body:
+        if body and self.command != "HEAD":
             self.wfile.write(body)
 
     def _send_static(self, path: str, head_only: bool = False):

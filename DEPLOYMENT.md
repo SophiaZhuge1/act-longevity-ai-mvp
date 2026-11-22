@@ -24,91 +24,37 @@ and select `gh-pages` with `/ (root)`.
 
 ---
 
-# Free Hosted Test Deployment
+# Hosted ACT Longevity AI MVP test deployment
 
-Recommended testing setup: **Render Free Web Service + MongoDB Atlas Free Cluster**.
+The included `render.yaml` builds React and serves it alongside the Python API on
+one Render web service. The backend uses MongoDB Atlas for assessment records and
+member progress. Use synthetic data for the hosted test.
 
-GitHub Pages is not suitable for the full version because it cannot run the Python backend. This app is now packaged so the Python backend serves both:
+1. Push the intended deployment branch to
+   [ACT Longevity AI MVP on GitHub](https://github.com/SophiaZhuge1/act-longevity-ai-mvp).
+   Keep `.env`, `backend/data/`, and local reports out of Git.
+2. In [MongoDB Atlas](https://cloud.mongodb.com/), create or select a test cluster.
+   Create an application database user with `readWrite` on `longevity_app` and copy
+   the Python driver's connection string. Use percent encoding for any reserved
+   characters in the username or password.
+3. In the [Render dashboard](https://dashboard.render.com/), choose **New > Blueprint**,
+   select the repository and deployment branch, and enter the connection string as
+   the secret `MONGODB_URI`. For an existing Blueprint, enter the secret in the web
+   service's **Environment** settings. The Blueprint sets `MONGODB_DB=longevity_app`
+   and `REQUIRE_MONGODB=true`.
+4. In the Render service, open **Connect > Outbound** and add those CIDR ranges to the
+   Atlas project's IP access list. If the first deploy failed before the allowlist
+   was in place, retry the deploy after saving the ranges.
+   [Render's Atlas connection guide](https://render.com/docs/connect-to-mongodb-atlas)
+5. Open `/api/health` on the Render URL and confirm HTTP 200 with
+   `{"ok": true, "database": "mongodb"}`. Submit a synthetic assessment, then sign in
+   with its test email and private access code after a service restart to verify
+   that the assessment history persisted.
 
-- the React frontend from `dist/`
-- the API under `/api/...`
+The assessment works with the database connection alone. To enable Ask ACT, add
+`OPENAI_API_KEY` in the Render service's environment. On Render Free, Gmail SMTP
+on port 587 is blocked, so report email requires a separate delivery setup.
+[Render Free limits](https://render.com/docs/free)
 
-The React app calls the backend with same-origin `/api` URLs, so no public API base URL is needed for this one-service deployment.
-
-## 1. Push This Folder To GitHub
-
-Create a new GitHub repository, for example:
-
-```text
-act-longevity-ai-mvp
-```
-
-Push the contents of this `longevity-app` folder to that repo.
-
-Do not commit:
-
-- `node_modules/`
-- `backend/data/local_store.json`
-- `.env`
-
-## 2. Create A Free MongoDB Atlas Cluster
-
-1. Go to https://www.mongodb.com/products/platform/atlas-database
-2. Create a free cluster.
-3. Create a database user and password.
-4. Allow network access from `0.0.0.0/0` for testing.
-5. Copy the connection string.
-
-It will look like:
-
-```text
-mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority
-```
-
-## 3. Deploy On Render
-
-1. Go to https://render.com/
-2. Create a free account.
-3. Click `New` -> `Blueprint`.
-4. Connect your GitHub repo.
-5. Render will read `render.yaml`.
-6. Add this environment variable when prompted:
-
-```text
-MONGODB_URI=mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority
-```
-
-The app will use:
-
-```text
-MONGODB_DB=longevity_app
-```
-
-## 4. What Render Will Run
-
-Build:
-
-```bash
-npm install && npm run build && python3 -m pip install -r backend/requirements.txt
-```
-
-Start:
-
-```bash
-python3 backend/app.py
-```
-
-## 5. Free-Tier Notes
-
-Render free web services can sleep after being idle, so the first visit may take around a minute to wake up.
-
-Local file storage on free web services is temporary. That is why MongoDB Atlas should be used for the vector/user data.
-
-## 6. Current API Keys
-
-No OpenAI API key is required for the mock MVP.
-
-Later production upgrades:
-
-- `OPENAI_API_KEY` for real LLM recommendations and embeddings.
-- Google Places, SerpAPI, or Bing Search API key for real postcode-based local resources.
+Existing local JSON records stay local. Any transfer of those records requires a
+separate migration.
