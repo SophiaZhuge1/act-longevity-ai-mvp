@@ -9,6 +9,7 @@ import {
 import './styles.css';
 import Marketplace from './Marketplace.jsx';
 import HealthChat from './HealthChat.jsx';
+import Membership, { checkoutReturn, clearBillingReturn, privateReportRequest, savedBillingReport } from './Membership.jsx';
 import { apiFetch, PAGES_MODE } from './pages-api.js';
 
 const API = import.meta.env.VITE_API_URL || '';
@@ -50,6 +51,8 @@ function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const [memberAccess, setMemberAccess] = useState({ email: '', access_code: '', authenticated: false });
   const [history, setHistory] = useState([]);
+  const [billingStatus, setBillingStatus] = useState(null);
+  const [returning] = useState(() => PAGES_MODE ? null : checkoutReturn());
   const resultsRef = useRef(null);
 
   useEffect(() => {
@@ -61,6 +64,29 @@ function App() {
       .then((data) => setQuestions(data.questions || []))
       .catch(() => setNotice('The assessment could not connect to the local service. Please start the Python backend.'));
   }, []);
+
+  useEffect(() => {
+    if (!returning) return;
+    const saved = savedBillingReport();
+    if (!saved?.chat_token || !saved?.user_id) {
+      setNotice('Sign in with your email and ACT access code to reopen your report.');
+      clearBillingReturn();
+      return;
+    }
+    privateReportRequest('/api/report', saved)
+      .then((report) => {
+        setDashboard(report);
+        setHistory(report.history || []);
+        setStage('results');
+        setNotice('');
+        clearBillingReturn();
+        window.setTimeout(() => document.getElementById('membership')?.scrollIntoView(), 100);
+      })
+      .catch((error) => {
+        setNotice('We could not reopen your report. Sign in below with your email and ACT access code.');
+        if (error.status === 403) clearBillingReturn();
+      });
+  }, [returning]);
 
   const visibleQuestions = useMemo(() => questions.filter((question) => questionIsVisible(question, answers)), [questions, answers]);
   const grouped = useMemo(() => visibleQuestions.reduce((all, question) => {
@@ -135,6 +161,7 @@ function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Assessment failed: ${response.status}`);
+      setBillingStatus(null);
       setDashboard(data);
       setHistory(data.history || []);
       if (!PAGES_MODE) setMemberAccess({ email: waitlist.email, access_code: data.member_access_code || memberAccess.access_code, authenticated: true });
@@ -162,7 +189,10 @@ function App() {
       setWaitlist((current) => ({ ...current, email: memberAccess.email }));
       setHistory(data.history || []);
       setMemberAccess((current) => ({ ...current, authenticated: true }));
-      setStage('progress'); setNotice('');
+      setBillingStatus(null);
+      setDashboard(data.report || null);
+      if (returning) clearBillingReturn();
+      setStage(returning && data.report ? 'results' : 'progress'); setNotice('');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (error) {
       setNotice(error.message || 'We could not open your progress record.');
@@ -171,7 +201,7 @@ function App() {
 
   function startRetake() {
     window.speechSynthesis?.cancel();
-    setDashboard(null); setAnswers({}); setConcerns([]); setSelectedPriorities([]); setActiveSection(0);
+    setDashboard(null); setBillingStatus(null); setAnswers({}); setConcerns([]); setSelectedPriorities([]); setActiveSection(0);
     setConsent({ report: false, legal: false, analytics: false }); setStage('welcome');
     setNotice('Welcome back. Check your details, confirm consent, then start your next wellness check.');
     window.setTimeout(() => document.getElementById('registration')?.scrollIntoView({ behavior: 'smooth' }), 80);
@@ -179,7 +209,7 @@ function App() {
 
   function restart() {
     window.speechSynthesis?.cancel();
-    setDashboard(null); setAnswers({}); setConcerns([]); setSelectedPriorities([]); setActiveSection(0); setStage('welcome'); setNotice('');
+    setDashboard(null); setBillingStatus(null); setAnswers({}); setConcerns([]); setSelectedPriorities([]); setActiveSection(0); setStage('welcome'); setNotice('');
   }
 
   return (
@@ -192,9 +222,9 @@ function App() {
       {stage === 'welcome' && <Welcome profile={profile} setProfile={setProfile} waitlist={waitlist} setWaitlist={setWaitlist} consent={consent} setConsent={setConsent} notice={notice} onBegin={beginAssessment} memberAccess={memberAccess} setMemberAccess={setMemberAccess} onOpenProgress={openProgress} busy={busy} onViewProgress={() => setStage('progress')} history={history} />}
       {stage === 'assessment' && <Assessment grouped={grouped} answers={answers} onAnswer={answerQuestion} activeSection={activeSection} setActiveSection={setActiveSection} notice={notice} onSubmit={preparePriorities} busy={busy} />}
       {stage === 'priorities' && <PrioritySelection concerns={concerns} selected={selectedPriorities} setSelected={setSelectedPriorities} notice={notice} busy={busy} onBack={() => { setStage('assessment'); setActiveSection(sectionOrder.length - 1); setNotice(''); }} onSubmit={submitAssessment} />}
-      {stage === 'progress' && <ProgressDashboard history={history} profile={profile} onRetake={startRetake} onClose={() => setStage(dashboard ? 'results' : 'welcome')} />}
-      {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={startRetake} onViewProgress={() => setStage('progress')} history={history} resultsRef={resultsRef} />}
-      {dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
+      {stage === 'progress' && <ProgressDashboard history={history} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(dashboard ? 'results' : 'welcome')} />}
+      {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={startRetake} onViewProgress={() => setStage('progress')} history={history} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
+      {PAGES_MODE && dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
       </div>
       <Footer />
     </div>
@@ -277,29 +307,32 @@ function PrioritySelection({ concerns, selected, setSelected, notice, busy, onBa
   return <main className="priority-page"><section className="priority-panel"><header><p className="eyebrow">One final step</p><h1>What matters most to you?</h1><p>{target ? `We found ${concerns.length} area${concerns.length === 1 ? '' : 's'} where support may help. Choose ${target === 3 ? 'three' : target} to put at the heart of your plan.` : 'No immediate concerns were identified. We will help you maintain what is working well.'}</p>{concerns.some((item) => item.clinical) && <p className="priority-guidance"><HeartPulse /> Important health flags will always appear clearly in your report, whether or not you select them here.</p>}</header>{concerns.length > 0 && <div className="priority-options">{concerns.map((item) => { const active = selected.includes(item.id); const disabled = !active && selected.length >= target; return <button type="button" className={active ? 'priority-option active' : 'priority-option'} onClick={() => toggle(item.id)} disabled={disabled} aria-pressed={active} key={item.id}><span>{active && <Check />}</span><div>{item.clinical && <small>Important health flag</small>}<strong>{item.title}</strong><p>{item.detail}</p></div></button>; })}</div>}{notice && <p className="notice" role="status">{notice}</p>}<div className="priority-actions"><button className="secondary-button" type="button" onClick={onBack}><ArrowLeft /> Back to answers</button><div><small>{selected.length} of {target} selected</small><button className="primary-button" type="button" onClick={onSubmit} disabled={busy || selected.length !== target}>{busy ? 'Creating your plan...' : 'Create my wellness plan'} <ArrowRight /></button></div></div></section></main>;
 }
 
-function Results({ dashboard, onRestart, onViewProgress, history, resultsRef }) {
+function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, billingStatus, setBillingStatus, returning }) {
   const [speaking, setSpeaking] = useState(false);
-  const movementVideos = dashboard.videos.filter((video) => video.category !== 'Food');
-  const foodVideos = dashboard.videos.filter((video) => video.category === 'Food');
+  const premium = PAGES_MODE ? dashboard : billingStatus?.premium;
+  const movementVideos = (premium?.videos || []).filter((video) => video.category !== 'Food');
+  const foodVideos = (premium?.videos || []).filter((video) => video.category === 'Food');
   const sortedScores = [...scoreMeta].sort((a, b) => dashboard.scores[a[0]] - dashboard.scores[b[0]]);
   const chosen = dashboard.selected_priorities || [];
-  function speak() { if (!('speechSynthesis' in window)) return; if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; } const recommendations = dashboard.recommendations.map((item) => `${item.title}. ${item.body}`).join(' '); const utterance = new SpeechSynthesisUtterance(`Hello ${dashboard.profile.name}. Here is your wellness summary. ${dashboard.persona} ${recommendations}`); utterance.rate = 0.86; utterance.pitch = 1.02; utterance.onend = () => setSpeaking(false); utterance.onerror = () => setSpeaking(false); setSpeaking(true); window.speechSynthesis.speak(utterance); }
+  useEffect(() => () => window.speechSynthesis?.cancel(), []);
+  function speak() { if (!('speechSynthesis' in window)) return; if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; } const recommendations = (premium?.recommendations || []).map((item) => `${item.title}. ${item.body}`).join(' '); const utterance = new SpeechSynthesisUtterance(`Hello ${dashboard.profile.name}. Here is your wellness summary. ${dashboard.persona} ${recommendations}`); utterance.rate = 0.86; utterance.pitch = 1.02; utterance.onend = () => setSpeaking(false); utterance.onerror = () => setSpeaking(false); setSpeaking(true); window.speechSynthesis.speak(utterance); }
   return <main className="results-page" ref={resultsRef} tabIndex="-1">
-    <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s personalised plan</h1><p>Higher scores mean fewer needs were reported. Start with one achievable next step.</p></div><div className="results-actions"><button className="secondary-button" type="button" onClick={onViewProgress}><History /> View progress</button><button className="secondary-button" type="button" onClick={onRestart}>Take another check</button></div></section>
+    <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s wellness report</h1><p>Higher scores mean fewer needs were reported.</p></div><div className="results-actions"><button className="secondary-button" type="button" onClick={onViewProgress}><History /> View progress</button><button className="secondary-button" type="button" onClick={onRestart}>Take another check</button></div></section>
     <section className="result-score-row">{scoreMeta.map(([key, label, Icon, colour]) => <div className={`result-score ${colour}`} key={key}><Icon /><span>{label}</span><strong>{dashboard.scores[key]}</strong><small>/100</small></div>)}</section>
-    <section className="results-overview"><article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article><article className="summary-card"><p className="eyebrow">Your personal summary</p><h2>{summaryHeadline(dashboard.scores)}</h2><p>{dashboard.persona}</p><div className="priority-list">{chosen.length ? chosen.map((item, index) => <div key={item.id}><span>{index + 1}</span><p><strong>{item.title}</strong><small>Your choice</small></p></div>) : sortedScores.slice(0, 3).map(([key, label], index) => <div key={key}><span>{index + 1}</span><p><strong>{label}</strong><small>{dashboard.scores[key]} / 100</small></p></div>)}</div><button className="listen-button" type="button" onClick={speak}>{speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my plan'}</button></article></section>
+    <section className="results-overview"><article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article><article className="summary-card"><p className="eyebrow">Your personal summary</p><h2>{summaryHeadline(dashboard.scores)}</h2><p>{dashboard.persona}</p><div className="priority-list">{chosen.length ? chosen.map((item, index) => <div key={item.id}><span>{index + 1}</span><p><strong>{item.title}</strong><small>Your choice</small></p></div>) : sortedScores.slice(0, 3).map(([key, label], index) => <div key={key}><span>{index + 1}</span><p><strong>{label}</strong><small>{dashboard.scores[key]} / 100</small></p></div>)}</div><button className="listen-button" type="button" onClick={speak}>{speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my summary'}</button></article></section>
     <DeliveryStatus delivery={dashboard.delivery} />
     {dashboard.member_access_code && <MemberAccessCode code={dashboard.member_access_code} emailed={dashboard.delivery?.email?.sent} />}
     {history.length > 1 && <ProgressPreview history={history} onViewProgress={onViewProgress} />}
     <ClinicalRiskSummary risks={dashboard.clinical_risks} />
-    <ContentHeading eyebrow="Your next best steps" title="Small actions, thoughtfully chosen" copy="Clinical needs first, followed by your choices and practical support." />
-    <section className="recommendation-grid">{dashboard.recommendations.map((item, index) => <Recommendation item={item} index={index} key={item.title} />)}</section>
+    {!PAGES_MODE && <Membership key={dashboard.user_id} report={dashboard} status={billingStatus} setStatus={setBillingStatus} returning={returning} />}
+    {premium?.recommendations?.length > 0 && <><ContentHeading eyebrow="Your next best steps" title="Small actions, thoughtfully chosen" copy="Clinical needs first, followed by your choices and practical support." />
+    <section className="recommendation-grid">{premium.recommendations.map((item, index) => <Recommendation item={item} index={index} key={item.title} />)}</section></>}
     <ContentHeading eyebrow="Understand your results" title="Your five areas in more detail" copy="What each score may mean and where support could help." />
     <section className="category-grid">{scoreMeta.map(([key, label, Icon, colour]) => <CategoryCard key={key} score={dashboard.scores[key]} label={label} Icon={Icon} colour={colour} />)}</section>
-    <section className="report-columns"><ReportSection icon={ClipboardList} eyebrow="Your choices" title="Your three priorities" items={chosen} emptyText="No support priorities were selected." /><ReportSection icon={ShieldCheck} eyebrow="Prevention" title="Prevention opportunities" items={dashboard.prevention_opportunities} emptyText="Your core prevention routines appear broadly on track." /><ReportSection icon={HeartPulse} eyebrow="For your doctor" title="Clinical points to discuss" items={dashboard.clinical_risks} emptyText="No major clinical discussion points were identified." /></section>
-    <ResourceGroups resources={dashboard.resources} postcode={dashboard.profile.postcode} />
-    <ContentHeading eyebrow="Do it at home" title="Gentle movement videos" copy="Choose a level that feels safe today." />
-    <section className="media-grid">{movementVideos.map((item) => <VideoCard item={item} key={item.title} />)}</section>
+    <section className="report-columns"><ReportSection icon={ClipboardList} eyebrow="Your choices" title="Your three priorities" items={chosen} emptyText="No support priorities were selected." />{premium && <ReportSection icon={ShieldCheck} eyebrow="Prevention" title="Prevention opportunities" items={premium.prevention_opportunities} emptyText="Your core prevention routines appear broadly on track." />}<ReportSection icon={HeartPulse} eyebrow="For your doctor" title="Clinical points to discuss" items={dashboard.clinical_risks} emptyText="No major clinical discussion points were identified." /></section>
+    {premium && <ResourceGroups resources={premium.resources} postcode={dashboard.profile.postcode} />}
+    {movementVideos.length > 0 && <><ContentHeading eyebrow="Do it at home" title="Gentle movement videos" copy="Choose a level that feels safe today." />
+    <section className="media-grid">{movementVideos.map((item) => <VideoCard item={item} key={item.title} />)}</section></>}
     {foodVideos.length > 0 && <><ContentHeading eyebrow="Nourish your day" title="Simple recipe ideas" copy="Healthy, low-effort meals chosen for your results." /><section className="media-grid">{foodVideos.map((item) => <VideoCard item={item} key={item.title} />)}</section></>}
     <section className="report-ready"><div><span className="report-icon"><FileText /></span><div><p className="eyebrow">Take your plan with you</p><h2>{PAGES_MODE ? 'Keep a copy of your plan' : 'Your PDF report is ready'}</h2><p>{PAGES_MODE ? 'Use your browser’s Print option to save this plan as a PDF. Progress lasts only for this visit.' : dashboard.delivery?.email?.sent ? `We emailed a copy to ${dashboard.delivery.email.to}.` : 'Your PDF has been prepared. Add valid email settings to send it automatically.'}</p></div></div><div className="report-sheet" aria-hidden="true"><b>ACT</b><span>My wellness<br />report</span></div></section>
   </main>;
@@ -317,10 +350,10 @@ function ProgressPreview({ history, onViewProgress }) {
   return <section className="progress-preview"><div><p className="eyebrow">Since your last check</p><h2>{improved ? `${improved} of your five areas moved upward` : 'Your latest scores are ready to compare'}</h2><p>Changes are a prompt for reflection, not a diagnosis. Small movements may simply reflect how life felt on the day.</p></div><button className="primary-button" type="button" onClick={onViewProgress}>See all trends <ArrowRight /></button></section>;
 }
 
-function ProgressDashboard({ history, profile, onRetake, onClose }) {
+function ProgressDashboard({ history, profile, onRetake, onClose, onViewReport }) {
   const latest = history.at(-1); const previous = history.at(-2);
   return <main className="progress-page">
-    <section className="progress-heading"><div><p className="eyebrow">My ACT progress</p><h1>{profile.name ? `${profile.name}’s wellness over time` : 'Your wellness over time'}</h1><p>Compare each check-in without losing sight of the whole picture. Higher scores mean fewer needs were reported.</p></div><div><button className="secondary-button" type="button" onClick={onClose}><ArrowLeft /> Back</button><button className="primary-button" type="button" onClick={onRetake}>Take another check <ArrowRight /></button></div></section>
+    <section className="progress-heading"><div><p className="eyebrow">My ACT progress</p><h1>{profile.name ? `${profile.name}’s wellness over time` : 'Your wellness over time'}</h1><p>Compare each check-in without losing sight of the whole picture. Higher scores mean fewer needs were reported.</p></div><div><button className="secondary-button" type="button" onClick={onClose}><ArrowLeft /> Back</button>{onViewReport && <button className="secondary-button" type="button" onClick={onViewReport}><FileText /> View latest report</button>}<button className="primary-button" type="button" onClick={onRetake}>Take another check <ArrowRight /></button></div></section>
     {!latest ? <section className="empty-progress"><History /><h2>No assessments are linked yet</h2><p>Complete a wellness check to begin your timeline.</p><button className="primary-button" type="button" onClick={onRetake}>Start my first check</button></section> : <>
       <section className="progress-summary"><div><CalendarDays /><span><small>Check-ins recorded</small><strong>{history.length}</strong></span></div><div><History /><span><small>First check</small><strong>{formatDate(history[0].created_at)}</strong></span></div><div><CheckCircle2 /><span><small>Latest check</small><strong>{formatDate(latest.created_at)}</strong></span></div></section>
       <section className="trend-panel"><header><div><p className="eyebrow">Five-area trend</p><h2>Your scores, check by check</h2></div><p>Look for the overall direction. One change alone does not confirm that health has improved or worsened.</p></header><TrendChart history={history} /><div className="trend-legend">{scoreMeta.map(([key, label, Icon, colour]) => <span className={colour} key={key}><i /><Icon /> {label}</span>)}</div></section>
