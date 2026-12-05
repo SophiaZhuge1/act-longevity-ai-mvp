@@ -58,3 +58,27 @@ on port 587 is blocked, so report email requires a separate delivery setup.
 
 Existing local JSON records stay local. Any transfer of those records requires a
 separate migration.
+
+## Stripe test subscriptions on Render staging
+
+The staging service deploys the `act-mongodb-staging` branch. Stripe is optional
+for the free report and accepts test-mode keys only.
+
+1. In the ACT Stripe test environment, create one ACT Wellness Membership
+   product with two recurring GBP prices. Set £9.99 per month and £99 per year.
+2. Create a promotion code backed by a 100% coupon restricted to that product.
+   For test members who should retain access without a card, use a coupon that
+   applies every billing period. Set the desired redemption limit in Stripe.
+3. Enable the test-mode customer portal and allow customers to manage payment
+   methods and cancel subscriptions.
+4. Add `STRIPE_SECRET_KEY`, `STRIPE_MONTHLY_PRICE_ID` and
+   `STRIPE_ANNUAL_PRICE_ID` in the staging service's Environment settings.
+   Render supplies the checkout return URL automatically. For a different HTTPS
+   staging domain, set `BILLING_RETURN_URL`.
+5. Test a successful payment with a Stripe test card, a zero-cost promotion code,
+   checkout cancellation, and subscription cancellation through the portal.
+   ACT reads the current subscription from Stripe when returning to the report
+   and whenever an API request accesses paid recommendations.
+6. Set `OPENAI_API_KEY` on the server to enable opted-in AI-generated next steps.
+   Members can still access the assessment-based recommendations while live AI is
+   unavailable.
