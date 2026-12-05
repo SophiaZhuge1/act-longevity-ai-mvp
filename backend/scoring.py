@@ -207,6 +207,31 @@ def score_answers(answers: dict) -> dict:
     }
 
 
+PUBLIC_SCORE_LABELS = {
+    "staying_healthy": "Staying Healthy",
+    "independence": "Independence",
+    "wellbeing": "Wellbeing",
+    "social_resources": "Social Resources",
+    "clinical_risk": "Clinical Risk",
+}
+
+
+def wellness_summary(scores: dict) -> str:
+    ranked = sorted(
+        (key for key in PUBLIC_SCORE_LABELS if key in scores),
+        key=scores.__getitem__,
+    )
+    if not ranked:
+        return "Your wellness scores reflect your answers from this check-in."
+    if scores[ranked[0]] == scores[ranked[-1]]:
+        return f"You scored {scores[ranked[0]]} out of 100 across your recorded wellness areas."
+    return (
+        f"Your highest score was in {PUBLIC_SCORE_LABELS[ranked[-1]]} "
+        f"and your lowest was in {PUBLIC_SCORE_LABELS[ranked[0]]}. "
+        "These scores reflect the answers you gave in this check-in."
+    )
+
+
 def persona_and_recommendations(profile: dict, answers: dict, scores: dict, selected_priority_ids: list[str] | None = None) -> dict:
     answers = sanitise_answers(answers)
     selected_priority_ids = selected_priority_ids or []
