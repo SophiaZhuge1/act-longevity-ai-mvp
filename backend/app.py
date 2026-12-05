@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import hashlib
 import secrets
 import time
 from collections import defaultdict, deque
@@ -17,18 +16,20 @@ from env_loader import load_env_file
 
 load_env_file()
 
+from billing import Billing, BillingError
 from email_service import send_report_email
 from ai_chat import ChatUnavailable, ai_available, answer_question
 from local_resources import resources_for
 from report_pdf import create_pdf_report
 from scoring import (
     ABILITY_OPTIONS, QUESTIONS, identified_concerns, persona_and_recommendations,
-    sanitise_answers, score_answers,
+    sanitise_answers, score_answers, wellness_summary,
 )
 from store import InvalidMemberAccess, MemberAccessRequired, Store
 
 
 store = Store()
+billing = Billing(store)
 APP_ROOT = Path(__file__).resolve().parents[1]
 DIST_DIR = APP_ROOT / "dist"
 RATE_LIMITS = defaultdict(deque)
@@ -74,18 +75,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": "Admin access required"}, status=403)
                 return
             user_id = parsed.path.split("/")[-1]
-            user = store.get_user(user_id)
-            self._send(user or {"error": "User not found"}, status=200 if user else 404)
-            return
-        if parsed.path == "/api/local-resources":
-            query = parse_qs(parsed.query)
-            user_id = query.get("user_id", [""])[0]
-            user = store.get_user(user_id)
-            token = self.headers.get("X-Chat-Token", "")
-            expected = user.get("chat_token_hash", "") if user else ""
-            authorised = bool(expected and secrets.compare_digest(hashlib.sha256(token.encode("utf-8")).hexdigest(), expected))
-            if not authorised:
+            user = store.authorised_report(user_id, self.headers.get("X-Chat-Token", ""))
+            if not user:
                 self._send({"resources": resources_for({}, query.get("postcode", [""])[0], {})})
+                return
+            if not self._membership_required(user):
                 return
             self._send({"resources": resources_for(user["scores"], user["profile"].get("postcode", ""), user.get("answers", {}))})
             return
@@ -97,6 +91,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json()
         except (JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             self._send({"error": str(exc) or "Invalid JSON request."}, status=400)
+            return
+        if parsed.path == "/api/report" or parsed.path.startswith("/api/billing/"):
+            self._report_or_billing(parsed.path, payload)
             return
         if parsed.path == "/api/concerns":
             answers = sanitise_answers(payload.get("answers", {}))
@@ -112,6 +109,11 @@ class Handler(BaseHTTPRequestHandler):
             except InvalidMemberAccess as exc:
                 self._send({"error": str(exc)}, status=401)
                 return
+            history = result["history"]
+            if history:
+                latest = store.member_report(result["member_id"], history[-1]["assessment_id"])
+                if latest:
+                    result["report"] = free_report(latest)
             self._send(result)
             return
         if parsed.path == "/api/assessments":
@@ -127,18 +129,13 @@ class Handler(BaseHTTPRequestHandler):
             except MemberAccessRequired as exc:
                 self._send({"error": str(exc)}, status=409)
                 return
-            record["resources"] = resources_for(scores, profile.get("postcode") or answers.get("postcode", ""), answers)
             delivery = prepare_report_delivery(record)
             record["delivery"] = delivery
             store.update_user_delivery(record["user_id"], delivery)
-            record.pop("chat_token_hash", None)
-            self._send(record, status=201)
+            self._send(free_report(record), status=201)
             return
         if parsed.path == "/api/chat":
             user_id = payload.get("user_id", "")
-            if not allow_request(f"chat:{user_id or self.client_address[0]}", limit=30, window_seconds=3600):
-                self._send({"error": "You have reached the Ask ACT hourly limit. Please try again later."}, status=429)
-                return
             message = payload.get("message", "")
             if not isinstance(message, str) or not message.strip() or len(message) > 600:
                 self._send({"error": "Please enter a question of up to 600 characters."}, status=400)
@@ -146,14 +143,14 @@ class Handler(BaseHTTPRequestHandler):
             if payload.get("ai_consent") is not True:
                 self._send({"error": "Please agree to share relevant assessment details with the AI service first."}, status=400)
                 return
-            user = store.get_user(user_id)
+            user = store.authorised_report(user_id, payload.get("chat_token", ""))
             if not user:
-                self._send({"error": "User not found"}, status=404)
+                self._send({"error": "Sign in or open your report again to use Ask ACT."}, status=403)
                 return
-            expected = user.get("chat_token_hash", "")
-            supplied = payload.get("chat_token", "")
-            if not isinstance(supplied, str) or not expected or not secrets.compare_digest(hashlib.sha256(supplied.encode("utf-8")).hexdigest(), expected):
-                self._send({"error": "This chat session is not authorised. Please complete a new assessment."}, status=403)
+            if not self._membership_required(user):
+                return
+            if not allow_request(f"chat:{user['member_id']}", limit=30, window_seconds=3600):
+                self._send({"error": "You have reached the Ask ACT hourly limit. Please try again later."}, status=429)
                 return
             try:
                 answer = answer_question(user, message.strip(), store.recent_chat(user_id))
@@ -164,6 +161,56 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"answer": answer})
             return
         self._send({"error": "Not found"}, status=404)
+
+    def _report_or_billing(self, path: str, payload: dict):
+        token = payload.get("chat_token", "")
+        record = store.authorised_report(payload.get("user_id", ""), token)
+        if not record:
+            self._send({"error": "Please sign in with your email and ACT access code."}, status=403)
+            return
+        member_id = record.get("member_id")
+        if path == "/api/report":
+            report = free_report({**record, "chat_token": token})
+            if member_id:
+                report["history"] = store.member_history(member_id)
+            self._send(report)
+            return
+        if not member_id:
+            self._send({"error": "Take a new wellness check to link this report to your membership."}, status=409)
+            return
+        if not allow_request(f"billing:{member_id}", limit=40, window_seconds=60):
+            self._send({"error": "Too many requests. Please wait a minute and try again."}, status=429)
+            return
+        try:
+            if path == "/api/billing/checkout":
+                self._send({"url": billing.checkout(member_id, payload.get("plan"))})
+            elif path == "/api/billing/portal":
+                self._send({"url": billing.portal(member_id)})
+            elif path == "/api/billing/status":
+                status = billing.status(member_id)
+                if status["active"]:
+                    status["premium"] = {
+                        **{key: record.get(key, []) for key in (
+                            "recommendations", "prevention_opportunities", "videos",
+                        )},
+                        "resources": resources_for(record["scores"], record["profile"].get("postcode", ""), record.get("answers", {})),
+                        "ai_available": ai_available(),
+                    }
+                self._send(status)
+            else:
+                self._send({"error": "Not found"}, status=404)
+        except BillingError as exc:
+            self._send({"error": str(exc)}, status=exc.status)
+
+    def _membership_required(self, record: dict) -> bool:
+        try:
+            if record.get("member_id") and billing.status(record["member_id"])["active"]:
+                return True
+        except BillingError as exc:
+            self._send({"error": str(exc)}, status=exc.status)
+            return False
+        self._send({"error": "An active ACT membership is required."}, status=402)
+        return False
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -195,6 +242,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Chat-Token, X-Admin-Key")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
         self.end_headers()
         if body and self.command != "HEAD":
@@ -264,9 +312,19 @@ def allow_request(key: str, limit: int, window_seconds: int) -> bool:
         return True
 
 
+def free_report(record: dict) -> dict:
+    return {
+        **{key: record[key] for key in (
+            "user_id", "profile", "scores", "clinical_risks", "selected_priorities",
+            "delivery", "chat_token", "member_access_code", "history",
+        ) if key in record},
+        "persona": wellness_summary(record.get("scores", {})),
+    }
+
+
 def prepare_report_delivery(record: dict) -> dict:
     try:
-        pdf_path = create_pdf_report(record)
+        pdf_path = create_pdf_report(free_report(record))
         email_result = send_report_email(record, pdf_path)
         return {
             "pdf_created": True,

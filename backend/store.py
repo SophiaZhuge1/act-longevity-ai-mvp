@@ -6,15 +6,17 @@ import hashlib
 import secrets
 import uuid
 from pathlib import Path
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from threading import Lock
 
-from scoring import embedding
+from scoring import PUBLIC_SCORE_LABELS, embedding, wellness_summary
 
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 LOCAL_DB = DATA_DIR / "local_store.json"
-SCORE_KEYS = ["staying_healthy", "independence", "wellbeing", "social_resources", "clinical_risk"]
+SCORE_KEYS = list(PUBLIC_SCORE_LABELS)
 
 
 class MemberAccessRequired(Exception):
@@ -29,6 +31,7 @@ class Store:
     def __init__(self) -> None:
         self.mongo = None
         self.db = None
+        self._local_billing_lock = Lock()
         uri = os.getenv("MONGODB_URI", "").strip()
         require_mongodb = os.getenv("REQUIRE_MONGODB", "false").lower() == "true"
         if uri:
@@ -185,6 +188,70 @@ class Store:
             "history": self.member_history(member["member_id"]),
         }
 
+    def member_report(self, member_id: str, user_id: str) -> dict | None:
+        record = self.get_user(user_id)
+        if not record or record.get("member_id") != member_id:
+            return None
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if self.db is not None:
+            self.db.users.update_one({"user_id": user_id, "member_id": member_id}, {
+                "$push": {"return_token_hashes": {"$each": [digest], "$slice": -10}},
+            })
+        else:
+            data = self._read_local()
+            stored = next(item for item in data["users"] if item["user_id"] == user_id)
+            stored["return_token_hashes"] = (stored.get("return_token_hashes", []) + [digest])[-10:]
+            self._write_local(data)
+        return {**record, "chat_token": token}
+
+    def authorised_report(self, user_id: str, token: str) -> dict | None:
+        if not isinstance(user_id, str) or not isinstance(token, str) or not token or len(token) > 128:
+            return None
+        record = self.get_user(user_id)
+        if not record:
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        hashes = [record.get("chat_token_hash", ""), *record.get("return_token_hashes", [])]
+        return record if any(secrets.compare_digest(digest, value) for value in hashes) else None
+
+    def billing_customer(self, member_id: str) -> str | None:
+        if self.db is not None:
+            member = self.db.members.find_one({"member_id": member_id}, {"stripe_customer_id": 1})
+        else:
+            member = next((item for item in self._read_local()["members"] if item["member_id"] == member_id), None)
+        return member.get("stripe_customer_id") if member else None
+
+    def set_billing_customer(self, member_id: str, customer: str) -> None:
+        if self.db is not None:
+            self.db.members.update_one({"member_id": member_id}, {"$set": {"stripe_customer_id": customer}})
+            return
+        data = self._read_local()
+        member = next(item for item in data["members"] if item["member_id"] == member_id)
+        member["stripe_customer_id"] = customer
+        self._write_local(data)
+
+    @contextmanager
+    def billing_lock(self, member_id: str):
+        if self.db is None:
+            with self._local_billing_lock:
+                yield True
+            return
+        owner = secrets.token_hex(16)
+        now = datetime.now(timezone.utc)
+        acquired = self.db.members.update_one({
+            "member_id": member_id,
+            "$or": [{"billing_lock": {"$exists": False}}, {"billing_lock.until": {"$lt": now}}],
+        }, {"$set": {"billing_lock": {"until": now + timedelta(seconds=90), "owner": owner}}})
+        try:
+            yield bool(acquired.modified_count)
+        finally:
+            if acquired.modified_count:
+                self.db.members.update_one(
+                    {"member_id": member_id, "billing_lock.owner": owner},
+                    {"$unset": {"billing_lock": ""}},
+                )
+
     def member_history(self, member_id: str) -> list[dict]:
         if self.db is not None:
             records = list(self.db.users.find({"member_id": member_id}, {"_id": 0}).sort("created_at", 1))
@@ -300,7 +367,7 @@ def history_item(record: dict) -> dict:
         "assessment_id": record.get("user_id"),
         "created_at": record.get("created_at"),
         "scores": {key: record.get("scores", {}).get(key, 0) for key in SCORE_KEYS},
-        "summary": record.get("persona", ""),
+        "summary": wellness_summary(record.get("scores", {})),
         "selected_priorities": record.get("selected_priorities", []),
         "clinical_risks": record.get("clinical_risks", []),
     }

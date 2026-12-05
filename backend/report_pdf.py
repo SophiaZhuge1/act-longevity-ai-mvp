@@ -8,17 +8,13 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from scoring import PUBLIC_SCORE_LABELS
+
 
 REPORT_DIR = Path(__file__).resolve().parent / "data" / "reports"
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-PUBLIC_SCORE_KEYS = [
-    ("staying_healthy", "Staying Healthy"),
-    ("independence", "Independence"),
-    ("wellbeing", "Wellbeing"),
-    ("social_resources", "Social Resources"),
-    ("clinical_risk", "Clinical Risk"),
-]
+PUBLIC_SCORE_KEYS = list(PUBLIC_SCORE_LABELS.items())
 
 
 def create_pdf_report(record: dict) -> Path:
@@ -59,15 +55,12 @@ def create_pdf_report(record: dict) -> Path:
 
     add_section(story, styles, "Clinical Risks to Discuss First", record.get("clinical_risks", []))
     add_section(story, styles, "Your Three Priorities", record.get("selected_priorities", []))
-    add_section(story, styles, "Other Priorities for Support", record.get("support_priorities", []))
-    add_section(story, styles, "Prevention Opportunities", record.get("prevention_opportunities", []))
-    add_section(story, styles, "Suggested Local and Home Support", record.get("recommendations", []))
 
     story += [
         Spacer(1, 10),
         Paragraph("What happens next?", styles["Heading2"]),
         Paragraph(
-            "You have been added to the ACT Healthy Longevity interest list if you opted in. We will contact you when the AI-powered support features are ready to try.",
+            "Open your ACT wellness report online for your spider diagram. Personalised recommendations are available with an ACT Wellness Membership.",
             styles["BodyText"],
         ),
     ]
