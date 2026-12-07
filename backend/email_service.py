@@ -1,99 +1,74 @@
+"""Transactional delivery; provider errors and credentials never reach clients."""
 from __future__ import annotations
 
+import base64
+import json
 import os
 import smtplib
+import ssl
 from email.message import EmailMessage
+from html import escape
 from pathlib import Path
+from urllib.request import Request, urlopen
+
+
+def deliver(recipient: str, subject: str, text: str, html: str, attachment: Path | None = None, idempotency_key: str | None = None) -> dict:
+    try:
+        sender = os.getenv("EMAIL_FROM") or os.getenv("SMTP_FROM") or os.getenv("SMTP_USERNAME", "")
+        key = os.getenv("RESEND_API_KEY", "")
+        if key and sender:
+            payload = {"from": sender, "to": [recipient], "subject": subject, "text": text, "html": html}
+            if attachment:
+                payload["attachments"] = [{"filename": attachment.name, "content": base64.b64encode(attachment.read_bytes()).decode()}]
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            if idempotency_key:
+                headers["Idempotency-Key"] = idempotency_key
+            request = Request("https://api.resend.com/emails", data=json.dumps(payload).encode(), headers=headers, method="POST")
+            with urlopen(request, timeout=20) as response:
+                result = json.load(response)
+            if not result.get("id"):
+                raise ValueError("Missing provider receipt")
+        else:
+            host = os.getenv("SMTP_HOST", "")
+            username = os.getenv("SMTP_USERNAME", "")
+            password = os.getenv("SMTP_PASSWORD", "")
+            if not all((host, username, password, sender)):
+                return {"sent": False, "reason": "Email delivery is unavailable. Please try again later."}
+            msg = EmailMessage()
+            msg["Subject"], msg["From"], msg["To"] = subject, sender, recipient
+            msg.set_content(text)
+            msg.add_alternative(html, subtype="html")
+            if attachment:
+                msg.add_attachment(attachment.read_bytes(), maintype="application", subtype="pdf", filename=attachment.name)
+            port = int(os.getenv("SMTP_PORT", "587"))
+            client = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+            with client(host, port, timeout=20) as smtp:
+                if port != 465:
+                    smtp.starttls(context=ssl.create_default_context())
+                smtp.login(username, password)
+                smtp.send_message(msg)
+        return {"sent": True, "to": recipient}
+    except Exception:
+        return {"sent": False, "reason": "Email delivery failed. Please try again later."}
+
+
+def send_verification_email(recipient: str, code: str) -> dict:
+    text = f"Your ACT email verification code is {code}. It expires in 10 minutes and can be used once. If you did not request this, ignore this email."
+    return deliver(recipient, "Verify your ACT email", text, f"<p>{escape(text)}</p>")
 
 
 def send_report_email(record: dict, pdf_path: Path) -> dict:
-    waitlist = record.get("waitlist", {})
-    recipient = waitlist.get("email", "").strip()
+    recipient = record.get("report_email") or record.get("waitlist", {}).get("email", "")
     if not recipient:
-        return {"sent": False, "reason": "No email address supplied."}
-
-    config = smtp_config()
-    if not config["host"] or not config["username"] or not config["password"]:
-        return {"sent": False, "reason": "Email is not configured. Add SMTP environment variables to send real emails."}
-
-    profile = record.get("profile", {})
-    name = profile.get("name") or "there"
-    msg = EmailMessage()
-    msg["Subject"] = "Your ACT Healthy Longevity taster report"
-    msg["From"] = config["from_email"]
-    msg["To"] = recipient
-    access_code = record.get("member_access_code")
-    msg.set_content(plain_email_body(name, waitlist.get("join") is True, access_code))
-    msg.add_alternative(html_email_body(name, waitlist.get("join") is True, access_code), subtype="html")
-
-    msg.add_attachment(
-        pdf_path.read_bytes(),
-        maintype="application",
-        subtype="pdf",
-        filename=pdf_path.name,
-    )
-
-    with smtplib.SMTP(config["host"], config["port"], timeout=20) as smtp:
-        if config["use_tls"]:
-            smtp.starttls()
-        smtp.login(config["username"], config["password"])
-        smtp.send_message(msg)
-
-    return {"sent": True, "to": recipient}
-
-
-def smtp_config() -> dict:
-    password = "".join((os.getenv("SMTP_PASSWORD", "")).split())
-    return {
-        "host": os.getenv("SMTP_HOST", ""),
-        "port": int(os.getenv("SMTP_PORT", "587")),
-        "username": os.getenv("SMTP_USERNAME", ""),
-        "password": password,
-        "from_email": os.getenv("SMTP_FROM", os.getenv("SMTP_USERNAME", "ACT <no-reply@actnow.health>")),
-        "use_tls": os.getenv("SMTP_USE_TLS", "true").lower() != "false",
-    }
-
-
-def plain_email_body(name: str, joined_waitlist: bool, access_code: str | None = None) -> str:
-    waitlist_line = (
-        "You are also on the interest list for the new ACT AI-powered Healthy Longevity features, and we will let you know when they are ready to try."
-        if joined_waitlist
-        else "You have not been added to the AI features waitlist."
-    )
-    progress_line = f"Your private ACT progress code is {access_code}. Keep it safe: you will need it with this email address to view future score trends." if access_code else "Your latest assessment has been added to your ACT progress history."
-    return f"""Hi {name},
-
-Thank you for completing the ACT Assess taster.
-
-Your Healthy Longevity report is attached as a PDF. It summarises your priorities for support, prevention opportunities, clinical risks to discuss with your doctor and your five-dimension profile.
-
-{waitlist_line}
-
-{progress_line}
-
-This report is for wellness support and is not a diagnosis.
-
-Warm wishes,
-The ACT team
-"""
-
-
-def html_email_body(name: str, joined_waitlist: bool, access_code: str | None = None) -> str:
-    waitlist_line = (
-        "You are also on the interest list for the new <b>ACT AI-powered Healthy Longevity</b> features, and we will let you know when they are ready to try."
-        if joined_waitlist
-        else "You have not been added to the AI features waitlist."
-    )
-    progress_line = f'Your private ACT progress code is <b style="font-size: 18px; letter-spacing: 1px;">{access_code}</b>. Keep it safe: you will need it with this email address to view future score trends.' if access_code else "Your latest assessment has been added to your ACT progress history."
-    return f"""
-    <div style="font-family: Georgia, serif; color: #17202e; line-height: 1.5;">
-      <h1 style="color: #062838;">Your ACT Healthy Longevity report</h1>
-      <p>Hi {name},</p>
-      <p>Thank you for completing the ACT Assess taster.</p>
-      <p>Your Healthy Longevity report is attached as a PDF. It summarises your priorities for support, prevention opportunities, clinical risks to discuss with your doctor and your five-dimension profile.</p>
-      <p>{waitlist_line}</p>
-      <p style="background: #e7f5f0; border-left: 4px solid #2f675a; padding: 14px;">{progress_line}</p>
-      <p style="color: #667085;">This report is for wellness support and is not a diagnosis.</p>
-      <p>Warm wishes,<br>The ACT team</p>
-    </div>
-    """
+        return {"sent": False, "reason": "No verified report email is available."}
+    paid = record.get("report_tier") == "paid"
+    name = record.get("profile", {}).get("name") or "there"
+    description = ("Your full report includes comprehensive personalised recommendations." if paid else
+                   "Your basic report includes your wellness scores and spider chart. Subscribe to ACT Wellness Membership to unlock comprehensive personalised recommendations.")
+    url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+    text = f"Hi {name},\n\nYour ACT Healthy Longevity report is attached. {description}\n\n{url}\n\nThis is wellness support, not a diagnosis."
+    return deliver(recipient, "Your ACT Healthy Longevity report", text,
+                   f"<p>Hi {escape(name)},</p><p>Your ACT Healthy Longevity report is attached.</p><p>{escape(description)}</p>" +
+                   (f'<p><a href="{escape(url, quote=True)}">Open ACT</a></p>' if url.startswith("https://") else "") +
+                   "<p>This is wellness support, not a diagnosis.</p>", pdf_path,
+                   f"report-{record['user_id']}-{record.get('report_tier', 'free')}")

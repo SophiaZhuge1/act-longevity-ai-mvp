@@ -42,7 +42,7 @@ class AskActTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with patch("store.LOCAL_DB", Path(directory) / "store.json"), patch.dict(os.environ, {"MONGODB_URI": ""}):
                 store = Store()
-                result = store.create_user_record(USER["profile"], USER["answers"], USER["scores"], ai_result, waitlist={"email": "private@example.com"})
+                result = store.create_user_record(USER["profile"], USER["answers"], USER["scores"], ai_result, waitlist={"email": "private@example.com"}, member_access=store.verified_member("private@example.com", USER["profile"]["postcode"]))
                 saved = store.get_user(result["user_id"])
                 self.assertNotIn("chat_token", saved)
                 self.assertNotEqual(saved["chat_token_hash"], result["chat_token"])

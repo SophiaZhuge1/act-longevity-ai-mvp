@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import mimetypes
 import os
 import secrets
@@ -17,7 +18,7 @@ from env_loader import load_env_file
 load_env_file()
 
 from billing import Billing, BillingError
-from email_service import send_report_email
+from email_service import send_report_email, send_verification_email
 from ai_chat import ChatUnavailable, ai_available, answer_question
 from local_resources import resources_for
 from report_pdf import create_pdf_report
@@ -25,7 +26,7 @@ from scoring import (
     ABILITY_OPTIONS, QUESTIONS, identified_concerns, persona_and_recommendations,
     sanitise_answers, score_answers, wellness_summary,
 )
-from store import InvalidMemberAccess, MemberAccessRequired, Store
+from store import MemberAccessRequired, Store, identity_hash, normalise_email
 
 
 store = Store()
@@ -74,25 +75,33 @@ class Handler(BaseHTTPRequestHandler):
             if not self._admin_authorised():
                 self._send({"error": "Admin access required"}, status=403)
                 return
-            user_id = parsed.path.split("/")[-1]
-            user = store.authorised_report(user_id, self.headers.get("X-Chat-Token", ""))
+            user = store.get_user(parsed.path.split("/")[-1])
+            self._send(user or {"error": "Not found"}, status=200 if user else 404)
+            return
+        if parsed.path == "/api/local-resources":
+            query = parse_qs(parsed.query)
+            user = store.authorised_report(query.get("user_id", [""])[0], self.headers.get("X-Chat-Token", ""))
             if not user:
-                self._send({"resources": resources_for({}, query.get("postcode", [""])[0], {})})
+                self._send({"error": "Please verify your email."}, status=403)
                 return
-            if not self._membership_required(user):
-                return
-            self._send({"resources": resources_for(user["scores"], user["profile"].get("postcode", ""), user.get("answers", {}))})
+            if self._membership_required(user):
+                self._send({"resources": resources_for(user["scores"], user["profile"].get("postcode", ""), user.get("answers", {}))})
             return
         self._send_static(parsed.path)
 
     def do_POST(self):
+        # Local JSON writes and one-time verification must not race between requests.
+        with store.auth_lock:
+            self._post()
+
+    def _post(self):
         parsed = urlparse(self.path)
         try:
             payload = self._read_json()
         except (JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             self._send({"error": str(exc) or "Invalid JSON request."}, status=400)
             return
-        if parsed.path == "/api/report" or parsed.path.startswith("/api/billing/"):
+        if parsed.path in {"/api/report", "/api/report/email"} or parsed.path.startswith("/api/billing/"):
             self._report_or_billing(parsed.path, payload)
             return
         if parsed.path == "/api/concerns":
@@ -100,18 +109,40 @@ class Handler(BaseHTTPRequestHandler):
             scores = score_answers(answers)
             self._send({"concerns": identified_concerns(answers, scores)})
             return
-        if parsed.path == "/api/members/login":
-            if not allow_request(f"login:{self.client_address[0]}", limit=10, window_seconds=900):
-                self._send({"error": "Too many sign-in attempts. Please wait 15 minutes and try again."}, status=429)
+        if parsed.path in {"/api/members/request", "/api/members/verify", "/api/members/login"}:
+            if not allow_request(f"login:{self.client_address[0]}", limit=20, window_seconds=900):
+                self._send({"error": "Too many sign-in attempts. Please wait 15 minutes."}, status=429)
                 return
             try:
-                result = store.authenticate_member(payload.get("email", ""), payload.get("access_code", ""))
-            except InvalidMemberAccess as exc:
-                self._send({"error": str(exc)}, status=401)
+                email, postcode = payload.get("email", ""), payload.get("postcode", "")
+                if not isinstance(email, str) or not isinstance(postcode, str):
+                    raise ValueError("Enter a valid email address and postcode.")
+                identity = identity_hash(email, postcode)
+            except ValueError as exc:
+                self._send({"error": str(exc)}, status=400)
                 return
-            history = result["history"]
-            if history:
-                latest = store.member_report(result["member_id"], history[-1]["assessment_id"])
+            if parsed.path == "/api/members/request":
+                if not allow_request(f"email:{hashlib.sha256(normalise_email(email).encode()).hexdigest()}", limit=5, window_seconds=900):
+                    self._send({"error": "Please wait before requesting another email."}, status=429)
+                    return
+                challenge = secrets.token_urlsafe(32)
+                code = str(secrets.randbelow(100_000_000)).zfill(8)
+                delivery = send_verification_email(normalise_email(email), code)
+                if not delivery["sent"]:
+                    self._send({"error": delivery["reason"]}, status=503)
+                    return
+                store.auth_put(challenge, {"kind": "challenge", "identity_hash": identity,
+                    "code_hash": hashlib.sha256(code.encode()).hexdigest()}, 600)
+                self._send({"challenge": challenge, "message": "Check your email for your one-time verification code."})
+                return
+            challenge = store.auth_get(payload.get("challenge", ""), "challenge", consume=True)
+            code = payload.get("code", "")
+            if not isinstance(code, str) or not challenge or challenge["identity_hash"] != identity or not secrets.compare_digest(challenge["code_hash"], hashlib.sha256(code.encode()).hexdigest()):
+                self._send({"error": "Verification failed or expired. Request a new email."}, status=401)
+                return
+            result = store.verified_member(email, postcode)
+            if result["history"]:
+                latest = store.member_report(result["member_id"], result["history"][-1]["assessment_id"])
                 if latest:
                     result["report"] = free_report(latest)
             self._send(result)
@@ -121,12 +152,18 @@ class Handler(BaseHTTPRequestHandler):
             answers = sanitise_answers(payload.get("answers", {}))
             consent = payload.get("consent", {})
             waitlist = payload.get("waitlist", {})
+            if not all(isinstance(value, dict) for value in (profile, consent, waitlist, payload.get("member_access", {}))):
+                self._send({"error": "Invalid assessment details."}, status=400)
+                return
+            if consent.get("report") is not True or consent.get("legal") is not True:
+                self._send({"error": "Report and legal consent are required."}, status=400)
+                return
             selected_priorities = payload.get("selected_priorities", [])[:3]
             scores = score_answers(answers)
             ai_result = persona_and_recommendations(profile, answers, scores, selected_priorities)
             try:
                 record = store.create_user_record(profile, answers, scores, ai_result, consent, waitlist, payload.get("member_access"))
-            except MemberAccessRequired as exc:
+            except (MemberAccessRequired, ValueError) as exc:
                 self._send({"error": str(exc)}, status=409)
                 return
             delivery = prepare_report_delivery(record)
@@ -166,9 +203,17 @@ class Handler(BaseHTTPRequestHandler):
         token = payload.get("chat_token", "")
         record = store.authorised_report(payload.get("user_id", ""), token)
         if not record:
-            self._send({"error": "Please sign in with your email and ACT access code."}, status=403)
+            self._send({"error": "Please verify your email to open your report."}, status=403)
             return
         member_id = record.get("member_id")
+        if path == "/api/report/email":
+            if not allow_request(f"report-email:{record['user_id']}", limit=3, window_seconds=900):
+                self._send({"error": "Please wait before retrying delivery."}, status=429)
+                return
+            delivery = prepare_report_delivery(record)
+            store.update_user_delivery(record["user_id"], delivery)
+            self._send(delivery)
+            return
         if path == "/api/report":
             report = free_report({**record, "chat_token": token})
             if member_id:
@@ -214,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
-        if length > 1_000_000:
+        if length < 0 or length > 1_000_000:
             raise ValueError("Request is too large.")
         raw = self.rfile.read(length).decode("utf-8") if length else "{}"
         payload = json.loads(raw or "{}")
@@ -316,7 +361,7 @@ def free_report(record: dict) -> dict:
     return {
         **{key: record[key] for key in (
             "user_id", "profile", "scores", "clinical_risks", "selected_priorities",
-            "delivery", "chat_token", "member_access_code", "history",
+            "delivery", "chat_token", "history",
         ) if key in record},
         "persona": wellness_summary(record.get("scores", {})),
     }
@@ -324,17 +369,20 @@ def free_report(record: dict) -> dict:
 
 def prepare_report_delivery(record: dict) -> dict:
     try:
-        pdf_path = create_pdf_report(free_report(record))
-        email_result = send_report_email(record, pdf_path)
-        return {
-            "pdf_created": True,
-            "email": email_result,
-        }
-    except Exception as exc:
-        return {
-            "pdf_created": False,
-            "email": {"sent": False, "reason": f"Report delivery failed: {exc}"},
-        }
+        paid = bool(record.get("member_id") and billing.status(record["member_id"])["active"])
+    except BillingError:
+        return {"pdf_created": False, "email": {"sent": False, "reason": "Membership could not be checked. Please retry delivery later."}}
+    tier = "paid" if paid else "free"
+    report = {**(record if paid else free_report(record)), "report_tier": tier}
+    try:
+        pdf_path = create_pdf_report(report)
+    except Exception:
+        return {"pdf_created": False, "email": {"sent": False, "reason": "Report could not be prepared. Please try again later."}}
+    try:
+        email_result = send_report_email({**record, "report_tier": tier}, pdf_path)
+    finally:
+        pdf_path.unlink(missing_ok=True)
+    return {"pdf_created": True, "tier": tier, "email": email_result}
 
 
 def run():

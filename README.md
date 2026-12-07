@@ -134,15 +134,11 @@ The current embeddings are deterministic local mock embeddings. Ask ACT uses the
 
 ## Longitudinal Progress
 
-The first assessment for an email address creates a private member record and an access code such as `ACT-ABCD-2345`. The code appears on the results screen and is included in the report email when SMTP succeeds. It is stored only as a hash.
+Take Assessment verifies the person's mailbox using an eight-digit, single-use email code (10-minute expiry). The resulting session lasts two hours. Email and postcode identify a record; they do not authenticate access by themselves. No permanent ACT access code is needed.
 
-A returning person signs in with the same email and access code. Each repeat assessment is saved as a separate immutable record linked to the member ID. The progress dashboard shows:
+Identity is SHA-256 of a canonical JSON pair containing the trimmed, lowercased email and the uppercase postcode with whitespace removed. A unique MongoDB identity index prevents duplicate members. These hashes are pseudonymous identifiers, not anonymous data. Changing postcode creates a separate identity; it does not silently merge histories.
 
-- all five scores across assessment dates;
-- the change since the previous assessment;
-- a dated list of past assessments, summaries and chosen priorities.
-
-Existing records created before this feature are not automatically claimed because email-only matching would expose private health history. Those users begin a new longitudinal record the next time they complete an assessment. The MVP applies basic per-instance limits to sign-in attempts and Ask ACT requests. Before a wider public launch, add a reviewed account-recovery flow, durable rate limiting, audit logs and a formal retention policy.
+After verification, matching legacy members are migrated using their existing email hash and latest profile postcode. Member IDs, assessment links and Stripe customer references are preserved. Missing or ambiguous postcode matches are not automatically claimed. Each new assessment remains a separate dated record. History and report access require verification or a private report token.
 
 ## Ask ACT AI
 
@@ -162,40 +158,11 @@ This is a wellness guide, not a diagnostic or emergency service. Clinical review
 
 ## Emailing PDF Reports
 
-The app creates a PDF report after each completed taster assessment. To email the PDF to the user, configure SMTP before starting the backend:
+Completed assessments send a PDF with five wellness scores and a spider chart. Free reports contain the basic summary, clinical flags, selected priorities and membership invitation. Active Stripe members receive comprehensive personalised recommendations, support priorities and prevention opportunities. Subscription status is checked server-side for every delivery; client tier flags are ignored.
 
-Create a local `.env` file:
+On Render Free, configure `RESEND_API_KEY` and `EMAIL_FROM` (a sender verified with Resend) for HTTPS delivery. Existing authenticated SMTP remains supported on hosts permitting SMTP: `SMTP_HOST`, `SMTP_PORT` (587 STARTTLS or 465 TLS), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`. Credentials stay server-side. Report email is independent of marketing waitlist consent.
 
-```bash
-cp .env.example .env
-```
-
-Then edit `.env` and add your real SMTP details:
-
-```text
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USERNAME=yourgmail@gmail.com
-SMTP_PASSWORD=your_16_character_app_password
-SMTP_FROM=ACT <yourgmail@gmail.com>
-SMTP_USE_TLS=true
-```
-
-Start the app:
-
-```bash
-npm run start
-```
-
-For testing, you can use an SMTP provider such as SendGrid, Mailgun, Postmark, Brevo, or a Gmail app password. Do not commit SMTP passwords to GitHub.
-
-If SMTP is not configured, the app still creates the PDF locally in:
-
-```text
-backend/data/reports/
-```
-
-The report page will show whether the email was sent or whether SMTP still needs to be configured.
+Email failures are shown without provider secrets. The report screen offers **Email my latest report**, which also delivers the full report after subscribing. Temporary PDF files are deleted after delivery attempts. Provider acceptance is reported as sent; inbox arrival must be verified separately.
 
 ## Deploy To Render
 
@@ -230,7 +197,9 @@ When ready, add:
 
 - `GET /api/questions`
 - `POST /api/assessments`
-- `POST /api/members/login`
+- `POST /api/members/request`
+- `POST /api/members/verify`
+- `POST /api/report/email`
 - `GET /api/users`
 - `GET /api/users/{user_id}`
 - `GET /api/local-resources?user_id=...`

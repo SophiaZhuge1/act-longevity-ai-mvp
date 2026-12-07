@@ -5,10 +5,12 @@ import os
 import hashlib
 import secrets
 import uuid
+import time
+import re
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from threading import Lock, RLock
 
 from scoring import PUBLIC_SCORE_LABELS, embedding, wellness_summary
 
@@ -23,15 +25,12 @@ class MemberAccessRequired(Exception):
     pass
 
 
-class InvalidMemberAccess(Exception):
-    pass
-
-
 class Store:
     def __init__(self) -> None:
         self.mongo = None
         self.db = None
         self._local_billing_lock = Lock()
+        self.auth_lock = RLock()
         uri = os.getenv("MONGODB_URI", "").strip()
         require_mongodb = os.getenv("REQUIRE_MONGODB", "false").lower() == "true"
         if uri:
@@ -42,7 +41,12 @@ class Store:
                 client = MongoClient(uri, serverSelectionTimeoutMS=5000)
                 client.admin.command("ping")
                 database = client[os.getenv("MONGODB_DB", "longevity_app")]
-                database.members.create_index("email_hash", unique=True)
+                # Retain legacy member IDs and billing references. Identity is now composite.
+                indexes = database.members.index_information()
+                if indexes.get("email_hash_1", {}).get("unique"):
+                    database.members.drop_index("email_hash_1")
+                database.members.create_index("identity_hash", unique=True, sparse=True)
+                database.auth.create_index("expires_at", expireAfterSeconds=0)
                 database.users.create_index([("member_id", 1), ("created_at", 1)])
             except Exception as exc:
                 if client is not None:
@@ -85,25 +89,13 @@ class Store:
         email = normalise_email(waitlist.get("email", ""))
         if not email or "@" not in email:
             raise MemberAccessRequired("A valid email address is required to create a private progress record.")
-        access_email = normalise_email(member_access.get("email", ""))
-        member = self._member_by_email(access_email) if member_access.get("access_code") else self._member_by_email(email)
-        access_code = None
-        if member_access.get("access_code"):
-            if email != access_email or not member or not verify_member_code(member, member_access.get("access_code", "")):
-                raise MemberAccessRequired("Your report email must match the email used to open this ACT progress record.")
-        elif member:
-            if not verify_member_code(member, member_access.get("access_code", "")):
-                raise MemberAccessRequired("An ACT progress record already exists for this email. Sign in with its private access code before adding another assessment.")
-        else:
-            access_code = create_access_code()
-            member = {
-                "member_id": f"M-{uuid.uuid4().hex[:12]}",
-                "email_hash": email_hash(email),
-                "access_code_hash": secret_hash(access_code),
-                "created_at": now,
-                "latest_profile": profile,
-            }
-            self._save_member(member)
+        identity = identity_hash(email, profile.get("postcode", ""))
+        session = self.auth_get(member_access.get("session_token", ""), "session")
+        if not session or session["identity_hash"] != identity:
+            raise MemberAccessRequired("Verify your email and postcode before taking this assessment.")
+        member = self._member_by_identity(email, profile.get("postcode", ""))
+        if not member:
+            raise MemberAccessRequired("Please verify your email again.")
         member_id = member["member_id"]
         vector_text = " ".join([
             ai_result["persona"],
@@ -127,6 +119,7 @@ class Store:
             "identified_concerns": ai_result.get("identified_concerns", []),
             "selected_priorities": ai_result.get("selected_priorities", []),
             "consent": {**consent, "captured_at": now},
+            "report_email": email,
             "waitlist": {**waitlist, "captured_at": now} if waitlist.get("join") else {"join": False},
             "created_at": now,
             "chat_token_hash": hashlib.sha256(chat_token.encode("utf-8")).hexdigest(),
@@ -173,20 +166,75 @@ class Store:
             self._write_local(data)
         self._update_member_profile(member_id, profile)
         result = {**record, "chat_token": chat_token}
-        if access_code:
-            result["member_access_code"] = access_code
         result["history"] = self.member_history(member_id)
         return result
 
-    def authenticate_member(self, email: str, access_code: str) -> dict:
-        member = self._member_by_email(normalise_email(email))
-        if not member or not verify_member_code(member, access_code):
-            raise InvalidMemberAccess("We could not match that email and ACT access code.")
-        return {
-            "member_id": member["member_id"],
-            "latest_profile": member.get("latest_profile", {}),
-            "history": self.member_history(member["member_id"]),
-        }
+    def auth_put(self, token: str, value: dict, ttl: int) -> None:
+        doc = {**value, "_id": hashlib.sha256(token.encode()).hexdigest(),
+               "expires_at": datetime.now(timezone.utc) + timedelta(seconds=ttl)}
+        if self.db is not None:
+            self.db.auth.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        else:
+            with self.auth_lock:
+                data = self._read_local()
+                doc["expires_at"] = doc["expires_at"].timestamp()
+                data.setdefault("auth", {})[doc["_id"]] = doc
+                self._write_local(data)
+
+    def auth_get(self, token: str, kind: str, consume=False) -> dict | None:
+        if not isinstance(token, str) or not token or len(token) > 128:
+            return None
+        key = hashlib.sha256(token.encode()).hexdigest()
+        if self.db is not None:
+            query = {"_id": key, "kind": kind, "expires_at": {"$gt": datetime.now(timezone.utc)}}
+            return self.db.auth.find_one_and_delete(query) if consume else self.db.auth.find_one(query)
+        with self.auth_lock:
+            data = self._read_local()
+            doc = data.get("auth", {}).get(key)
+            if not doc or doc["kind"] != kind or doc["expires_at"] <= time.time():
+                return None
+            if consume:
+                del data["auth"][key]
+                self._write_local(data)
+            return doc
+
+    def verified_member(self, email: str, postcode: str) -> dict:
+        identity = identity_hash(email, postcode)
+        with self.auth_lock:
+            member = self._member_by_identity(email, postcode)
+            if not member:
+                member = {"member_id": f"M-{uuid.uuid4().hex[:12]}",
+                          "identity_hash": identity, "email_hash": email_hash(email),
+                          "created_at": datetime.now(timezone.utc).isoformat(), "latest_profile": {}}
+                if self.db is not None:
+                    self.db.members.update_one({"identity_hash": identity}, {"$setOnInsert": member}, upsert=True)
+                    member = self.db.members.find_one({"identity_hash": identity}, {"_id": 0})
+                else:
+                    self._save_member(member)
+            token = secrets.token_urlsafe(32)
+            self.auth_put(token, {"kind": "session", "identity_hash": identity, "member_id": member["member_id"]}, 7200)
+            return {"session_token": token, "member_id": member["member_id"],
+                    "latest_profile": member.get("latest_profile", {}),
+                    "history": self.member_history(member["member_id"])}
+
+    def _member_by_identity(self, email: str, postcode: str) -> dict | None:
+        identity = identity_hash(email, postcode)
+        if self.db is not None:
+            member = self.db.members.find_one({"identity_hash": identity}, {"_id": 0})
+            candidates = list(self.db.members.find({"email_hash": email_hash(email), "identity_hash": {"$exists": False}}, {"_id": 0}))
+        else:
+            members = self._read_local().get("members", [])
+            member = next((m for m in members if m.get("identity_hash") == identity), None)
+            candidates = [m for m in members if m.get("email_hash") == email_hash(email) and not m.get("identity_hash")]
+        if member:
+            return member
+        # Only migrate after mailbox verification, and only an exact postcode match.
+        matches = [m for m in candidates if normalise_postcode(m.get("latest_profile", {}).get("postcode", "")) == normalise_postcode(postcode)]
+        if len(matches) == 1:
+            member = {**matches[0], "identity_hash": identity}
+            self._save_member(member)
+            return member
+        return None
 
     def member_report(self, member_id: str, user_id: str) -> dict | None:
         record = self.get_user(user_id)
@@ -258,14 +306,6 @@ class Store:
         else:
             records = sorted((item for item in self._read_local().get("users", []) if item.get("member_id") == member_id), key=lambda item: item.get("created_at", ""))
         return [history_item(record) for record in records]
-
-    def _member_by_email(self, email: str) -> dict | None:
-        if not email:
-            return None
-        hashed = email_hash(email)
-        if self.db is not None:
-            return self.db.members.find_one({"email_hash": hashed}, {"_id": 0})
-        return next((item for item in self._read_local().get("members", []) if item.get("email_hash") == hashed), None)
 
     def _save_member(self, member: dict) -> None:
         if self.db is not None:
@@ -340,26 +380,13 @@ def cosine(a: list[float], b: list[float]) -> float:
 
 
 def normalise_email(value: str) -> str:
-    return (value or "").strip().lower()
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid email address.")
+    return value.strip().lower()
 
 
 def email_hash(email: str) -> str:
     return hashlib.sha256(normalise_email(email).encode("utf-8")).hexdigest()
-
-
-def secret_hash(value: str) -> str:
-    return hashlib.sha256((value or "").strip().upper().encode("utf-8")).hexdigest()
-
-
-def verify_member_code(member: dict, access_code: str) -> bool:
-    expected = member.get("access_code_hash", "")
-    return bool(expected and access_code and secrets.compare_digest(secret_hash(access_code), expected))
-
-
-def create_access_code() -> str:
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    raw = "".join(secrets.choice(alphabet) for _ in range(8))
-    return f"ACT-{raw[:4]}-{raw[4:]}"
 
 
 def history_item(record: dict) -> dict:
@@ -418,3 +445,17 @@ def waitlist_record(user_id: str, profile: dict, waitlist: dict, created_at: str
         "interest_type": waitlist.get("interest_type", "Individual"),
         "created_at": created_at,
     }
+
+
+def normalise_postcode(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid postcode.")
+    return "".join(value.split()).upper()
+
+
+def identity_hash(email: str, postcode: str) -> str:
+    email = normalise_email(email)
+    postcode = normalise_postcode(postcode)
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or not re.fullmatch(r"[A-Z0-9]{3,10}", postcode):
+        raise ValueError("Enter a valid email address and postcode.")
+    return hashlib.sha256(json.dumps([email, postcode], separators=(",", ":")).encode()).hexdigest()

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from store import InvalidMemberAccess, MemberAccessRequired, Store
+from store import MemberAccessRequired, Store
 
 
 SCORES = {
@@ -42,41 +42,53 @@ class LongitudinalStoreTests(unittest.TestCase):
             item.stop()
         self.directory.cleanup()
 
-    def test_first_and_returning_assessments_share_one_timeline(self):
-        first = self.store.create_user_record(PROFILE, {}, SCORES, AI_RESULT, waitlist=WAITLIST)
-        code = first["member_access_code"]
-        self.assertTrue(code.startswith("ACT-"))
-        self.assertEqual(len(first["history"]), 1)
+    def access(self, email="jane@example.com", postcode="SW1A 1AA"):
+        return self.store.verified_member(email, postcode)
 
-        login = self.store.authenticate_member(" JANE@example.com ", code.lower())
-        self.assertEqual(len(login["history"]), 1)
-        self.assertEqual(login["member_id"], first["member_id"])
+    def create(self, access, profile=PROFILE, waitlist=WAITLIST):
+        return self.store.create_user_record(profile, {}, SCORES, AI_RESULT, waitlist=waitlist, member_access=access)
 
-        improved = {**SCORES, "wellbeing": 78, "clinical_risk": 72}
-        second = self.store.create_user_record(
-            PROFILE, {}, improved, AI_RESULT, waitlist=WAITLIST,
-            member_access={"email": "jane@example.com", "access_code": code},
-        )
-        self.assertEqual(second["member_id"], first["member_id"])
+    def test_normalized_identity_links_history(self):
+        first = self.create(self.access())
+        login = self.access(" JANE@example.com ", " sw1a1aa ")
+        second = self.create(login)
+        self.assertEqual(first["member_id"], second["member_id"])
         self.assertEqual(len(second["history"]), 2)
-        self.assertEqual(second["history"][-1]["scores"]["wellbeing"], 78)
-        self.assertNotIn("member_access_code", second)
+        self.assertNotIn("member_access_code", first)
+        self.assertEqual(first["report_email"], WAITLIST["email"])
+        self.assertNotIn("email", first["waitlist"])
 
-    def test_existing_email_requires_private_code(self):
-        self.store.create_user_record(PROFILE, {}, SCORES, AI_RESULT, waitlist=WAITLIST)
+    def test_no_history_without_verification(self):
+        self.create(self.access())
         with self.assertRaises(MemberAccessRequired):
-            self.store.create_user_record(PROFILE, {}, SCORES, AI_RESULT, waitlist=WAITLIST)
-        with self.assertRaises(InvalidMemberAccess):
-            self.store.authenticate_member("jane@example.com", "ACT-WRONG-0000")
+            self.create({})
 
-    def test_authenticated_timeline_email_cannot_be_changed(self):
-        first = self.store.create_user_record(PROFILE, {}, SCORES, AI_RESULT, waitlist=WAITLIST)
+    def test_session_cannot_change_identity(self):
+        access = self.access()
         with self.assertRaises(MemberAccessRequired):
-            self.store.create_user_record(
-                PROFILE, {}, SCORES, AI_RESULT,
-                waitlist={"email": "different@example.com"},
-                member_access={"email": "jane@example.com", "access_code": first["member_access_code"]},
-            )
+            self.create(access, waitlist={"email": "other@example.com"})
+        with self.assertRaises(MemberAccessRequired):
+            self.create(access, profile={**PROFILE, "postcode": "E1 1AA"})
+
+    def test_same_email_different_postcode_has_separate_history(self):
+        first = self.create(self.access())
+        second = self.create(self.access(postcode="E1 1AA"), profile={**PROFILE, "postcode": "E1 1AA"})
+        self.assertNotEqual(first["member_id"], second["member_id"])
+        self.assertEqual(len(second["history"]), 1)
+
+    def test_legacy_member_migration_preserves_billing_and_history(self):
+        from store import email_hash
+        self.store._save_member({"member_id": "legacy", "email_hash": email_hash(WAITLIST["email"]), "latest_profile": PROFILE, "stripe_customer_id": "cus_existing"})
+        access = self.access()
+        self.assertEqual(access["member_id"], "legacy")
+        self.assertEqual(self.store.billing_customer("legacy"), "cus_existing")
+
+    def test_sessions_expire_and_store_only_token_hashes(self):
+        access = self.access()
+        self.assertNotIn(access["session_token"], self.local_db.read_text())
+        self.store.auth_put(access["session_token"], {"kind": "session"}, -1)
+        with self.assertRaises(MemberAccessRequired):
+            self.create(access)
 
 
 if __name__ == "__main__":

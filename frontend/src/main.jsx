@@ -49,7 +49,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [chatOpen, setChatOpen] = useState(false);
-  const [memberAccess, setMemberAccess] = useState({ email: '', access_code: '', authenticated: false });
+  const [memberAccess, setMemberAccess] = useState({ email: '', postcode: '', code: '', challenge: '', session_token: '', authenticated: false });
   const [history, setHistory] = useState([]);
   const [billingStatus, setBillingStatus] = useState(null);
   const [returning] = useState(() => PAGES_MODE ? null : checkoutReturn());
@@ -69,7 +69,7 @@ function App() {
     if (!returning) return;
     const saved = savedBillingReport();
     if (!saved?.chat_token || !saved?.user_id) {
-      setNotice('Sign in with your email and ACT access code to reopen your report.');
+      setNotice('Sign in with your email verification to reopen your report.');
       clearBillingReturn();
       return;
     }
@@ -83,7 +83,7 @@ function App() {
         window.setTimeout(() => document.getElementById('membership')?.scrollIntoView(), 100);
       })
       .catch((error) => {
-        setNotice('We could not reopen your report. Sign in below with your email and ACT access code.');
+        setNotice('We could not reopen your report. Sign in below with your email verification.');
         if (error.status === 403) clearBillingReturn();
       });
   }, [returning]);
@@ -103,7 +103,7 @@ function App() {
     setAnswers(Object.fromEntries(Object.entries(next).filter(([key]) => visibleIds.has(key))));
   }
 
-  function beginAssessment(event) {
+  async function beginAssessment(event) {
     event.preventDefault();
     if (!profile.name.trim() || !profile.postcode.trim() || (!PAGES_MODE && !waitlist.email.trim()) || !profile.dob) {
       setNotice('Please add your first name, date of birth, email address and postcode.');
@@ -115,6 +115,10 @@ function App() {
     }
     if (!PAGES_MODE && !consent.legal) {
       setNotice('Please read and accept the ACT Terms and Conditions, Privacy Policy and Cookie Policy.');
+      return;
+    }
+    if (!PAGES_MODE && (!memberAccess.authenticated || memberAccess.email.trim().toLowerCase() !== waitlist.email.trim().toLowerCase() || memberAccess.postcode.replace(/\s/g, '').toUpperCase() !== profile.postcode.replace(/\s/g, '').toUpperCase())) {
+      await requestVerification(waitlist.email, profile.postcode, true);
       return;
     }
     setNotice('');
@@ -164,7 +168,7 @@ function App() {
       setBillingStatus(null);
       setDashboard(data);
       setHistory(data.history || []);
-      if (!PAGES_MODE) setMemberAccess({ email: waitlist.email, access_code: data.member_access_code || memberAccess.access_code, authenticated: true });
+
       setStage('results');
       setNotice('');
       window.setTimeout(() => resultsRef.current?.focus(), 80);
@@ -173,30 +177,46 @@ function App() {
     } finally { setBusy(false); }
   }
 
+  async function requestVerification(email, postcode, begin = false) {
+    setBusy(true); setNotice('Sending email verification…');
+    try {
+      const response = await apiFetch(`${API}/api/members/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, postcode }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      setMemberAccess({ email, postcode, code: '', challenge: data.challenge, authenticated: false, begin });
+      setNotice(data.message);
+      document.getElementById('email-verification')?.scrollIntoView({ behavior: 'smooth' });
+    } catch (error) { setNotice(error.message || 'Verification email could not be sent.'); }
+    finally { setBusy(false); }
+  }
+
   async function openProgress(event) {
     event?.preventDefault();
-    if (!memberAccess.email.trim() || !memberAccess.access_code.trim()) {
-      setNotice('Please enter the email address and ACT access code from your report email.');
+    if (!memberAccess.challenge) {
+      await requestVerification(memberAccess.email, memberAccess.postcode);
       return;
     }
     try {
-      setBusy(true); setNotice('Opening your private progress record...');
-      const response = await apiFetch(`${API}/api/members/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(memberAccess) });
+      setBusy(true); setNotice('Opening your private progress record…');
+      const response = await apiFetch(`${API}/api/members/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(memberAccess) });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'We could not open your progress record.');
+      if (!response.ok) {
+        setMemberAccess((current) => ({ ...current, challenge: '', code: '' }));
+        throw new Error(data.error || 'Please request another verification email.');
+      }
       const { user_id, ...latestProfile } = data.latest_profile || {};
-      setProfile((current) => ({ ...current, ...latestProfile }));
+      setProfile((current) => ({ ...current, ...(!memberAccess.begin ? latestProfile : {}), postcode: memberAccess.postcode }));
       setWaitlist((current) => ({ ...current, email: memberAccess.email }));
       setHistory(data.history || []);
-      setMemberAccess((current) => ({ ...current, authenticated: true }));
+      setMemberAccess((current) => ({ ...current, code: '', challenge: '', session_token: data.session_token, authenticated: true }));
       setBillingStatus(null);
       setDashboard(data.report || null);
       if (returning) clearBillingReturn();
-      setStage(returning && data.report ? 'results' : 'progress'); setNotice('');
+      setStage(memberAccess.begin ? 'assessment' : data.history.length ? 'progress' : 'welcome');
+      setNotice(data.history.length ? `${data.history.length} previous assessment(s) linked. View your progress from the report.` : 'Email verified. You can now take your assessment.');
       window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (error) {
-      setNotice(error.message || 'We could not open your progress record.');
-    } finally { setBusy(false); }
+    } catch (error) { setNotice(error.message || 'We could not open your progress record.'); }
+    finally { setBusy(false); }
   }
 
   function startRetake() {
@@ -220,9 +240,10 @@ function App() {
       {activeTab !== 'wellness' && <Marketplace tab={activeTab} profile={profile} setProfile={setProfile} answers={answers} onProfile={() => setActiveTab('wellness')} />}
       <div hidden={activeTab !== 'wellness'}>
       {stage === 'welcome' && <Welcome profile={profile} setProfile={setProfile} waitlist={waitlist} setWaitlist={setWaitlist} consent={consent} setConsent={setConsent} notice={notice} onBegin={beginAssessment} memberAccess={memberAccess} setMemberAccess={setMemberAccess} onOpenProgress={openProgress} busy={busy} onViewProgress={() => setStage('progress')} history={history} />}
+      {stage === 'assessment' && history.length > 0 && <section className="returning-access"><p>{history.length} previous assessment(s) linked to your verified account.</p><button className="secondary-button" onClick={() => setStage('progress')}>View my assessment history</button></section>}
       {stage === 'assessment' && <Assessment grouped={grouped} answers={answers} onAnswer={answerQuestion} activeSection={activeSection} setActiveSection={setActiveSection} notice={notice} onSubmit={preparePriorities} busy={busy} />}
       {stage === 'priorities' && <PrioritySelection concerns={concerns} selected={selectedPriorities} setSelected={setSelectedPriorities} notice={notice} busy={busy} onBack={() => { setStage('assessment'); setActiveSection(sectionOrder.length - 1); setNotice(''); }} onSubmit={submitAssessment} />}
-      {stage === 'progress' && <ProgressDashboard history={history} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(dashboard ? 'results' : 'welcome')} />}
+      {stage === 'progress' && <ProgressDashboard history={history} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(memberAccess.begin ? 'assessment' : dashboard ? 'results' : 'welcome')} />}
       {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={startRetake} onViewProgress={() => setStage('progress')} history={history} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
       {PAGES_MODE && dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
       </div>
@@ -274,7 +295,7 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
         {!PAGES_MODE && <div className="check-row legal-consent"><input id="legal-consent" type="checkbox" checked={consent.legal} onChange={(event) => setConsent({ ...consent, legal: event.target.checked })} /><label htmlFor="legal-consent">I have read and agree to the <a href={`${import.meta.env.BASE_URL}legal/terms-and-conditions.pdf`} target="_blank" rel="noreferrer">Terms and Conditions</a>, and I acknowledge the <a href={`${import.meta.env.BASE_URL}legal/privacy-policy.pdf`} target="_blank" rel="noreferrer">Privacy Policy</a> and <a href={`${import.meta.env.BASE_URL}legal/cookie-policy.pdf`} target="_blank" rel="noreferrer">Cookie Policy</a>.</label></div>}
         {!PAGES_MODE && <label className="check-row optional"><input type="checkbox" checked={consent.analytics} onChange={(event) => setConsent({ ...consent, analytics: event.target.checked })} /><span>ACT may use my anonymised answers to understand population wellbeing. This is optional.</span></label>}
         {notice && <p className="notice" role="status">{notice}</p>}
-        <button className="primary-button" type="submit">Start my wellness check <ArrowRight /></button><p className="time-note">About 8 minutes · Free</p>
+        <button className="primary-button" type="submit" disabled={busy}>Take Assessment <ArrowRight /></button><p className="time-note">About 8 minutes · Free</p>
       </form>
     </section>
   </main>;
@@ -282,7 +303,14 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
 
 function ReturningAccess({ memberAccess, setMemberAccess, onSubmit, busy, notice, onViewProgress, history }) {
   if (memberAccess.authenticated) return <section className="returning-access signed-in"><div><span className="returning-icon"><CheckCircle2 /></span><div><p className="eyebrow">Welcome back</p><h2>Your next check will join your progress timeline</h2><p>{history.length} previous assessment{history.length === 1 ? '' : 's'} available to compare.</p></div></div><button className="secondary-button" type="button" onClick={onViewProgress}><History /> View my progress</button></section>;
-  return <section className="returning-access"><div className="returning-copy"><span className="returning-icon"><History /></span><div><p className="eyebrow">Completed ACT before?</p><h2>See how your wellness has changed</h2><p>Use the email address and private access code from your ACT report email.</p></div></div><form onSubmit={onSubmit}><label>Email address {PAGES_MODE && <small>Optional · not sent or stored</small>}<input type="email" value={memberAccess.email} onChange={(event) => setMemberAccess({ ...memberAccess, email: event.target.value })} autoComplete="email" placeholder="jane@example.com" /></label><label>ACT access code<input value={memberAccess.access_code} onChange={(event) => setMemberAccess({ ...memberAccess, access_code: event.target.value.toUpperCase() })} autoComplete="one-time-code" placeholder="ACT-ABCD-2345" /></label><button className="secondary-button" type="submit" disabled={busy}><LockKeyhole /> {busy ? 'Opening...' : 'Open my progress'}</button>{notice && <p className="returning-notice" role="status">{notice}</p>}</form></section>;
+  return <section className="returning-access" id="email-verification"><div className="returning-copy"><span className="returning-icon"><History /></span><div><p className="eyebrow">Your private ACT record</p><h2>Continue with your email and postcode</h2><p>We will verify your email before opening your assessment history. No ACT access code is needed.</p></div></div><form onSubmit={onSubmit}>
+    <label>Email address<input type="email" required disabled={!!memberAccess.challenge} value={memberAccess.email} onChange={(event) => setMemberAccess({ ...memberAccess, email: event.target.value })} autoComplete="email" /></label>
+    <label>Postcode<input required disabled={!!memberAccess.challenge} value={memberAccess.postcode} onChange={(event) => setMemberAccess({ ...memberAccess, postcode: event.target.value })} autoComplete="postal-code" /></label>
+    {memberAccess.challenge && <label>Email verification code<input required inputMode="numeric" autoComplete="one-time-code" value={memberAccess.code} onChange={(event) => setMemberAccess({ ...memberAccess, code: event.target.value.trim() })} /></label>}
+    <button className="secondary-button" type="submit" disabled={busy}><LockKeyhole />{busy ? 'Please wait…' : memberAccess.challenge ? 'Verify email and continue' : 'Send verification email'}</button>
+    {memberAccess.challenge && <button type="button" className="text-button" disabled={busy} onClick={() => setMemberAccess({ ...memberAccess, challenge: '', code: '' })}>Use different details or request a new code</button>}
+    {notice && <p className="returning-notice" role="status">{notice}</p>}
+  </form></section>;
 }
 
 function Assessment({ grouped, answers, onAnswer, activeSection, setActiveSection, notice, onSubmit, busy }) {
@@ -320,8 +348,7 @@ function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, bi
     <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s wellness report</h1><p>Higher scores mean fewer needs were reported.</p></div><div className="results-actions"><button className="secondary-button" type="button" onClick={onViewProgress}><History /> View progress</button><button className="secondary-button" type="button" onClick={onRestart}>Take another check</button></div></section>
     <section className="result-score-row">{scoreMeta.map(([key, label, Icon, colour]) => <div className={`result-score ${colour}`} key={key}><Icon /><span>{label}</span><strong>{dashboard.scores[key]}</strong><small>/100</small></div>)}</section>
     <section className="results-overview"><article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article><article className="summary-card"><p className="eyebrow">Your personal summary</p><h2>{summaryHeadline(dashboard.scores)}</h2><p>{dashboard.persona}</p><div className="priority-list">{chosen.length ? chosen.map((item, index) => <div key={item.id}><span>{index + 1}</span><p><strong>{item.title}</strong><small>Your choice</small></p></div>) : sortedScores.slice(0, 3).map(([key, label], index) => <div key={key}><span>{index + 1}</span><p><strong>{label}</strong><small>{dashboard.scores[key]} / 100</small></p></div>)}</div><button className="listen-button" type="button" onClick={speak}>{speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my summary'}</button></article></section>
-    <DeliveryStatus delivery={dashboard.delivery} />
-    {dashboard.member_access_code && <MemberAccessCode code={dashboard.member_access_code} emailed={dashboard.delivery?.email?.sent} />}
+    <ReportDelivery dashboard={dashboard} />
     {history.length > 1 && <ProgressPreview history={history} onViewProgress={onViewProgress} />}
     <ClinicalRiskSummary risks={dashboard.clinical_risks} />
     {!PAGES_MODE && <Membership key={dashboard.user_id} report={dashboard} status={billingStatus} setStatus={setBillingStatus} returning={returning} />}
@@ -334,15 +361,10 @@ function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, bi
     {movementVideos.length > 0 && <><ContentHeading eyebrow="Do it at home" title="Gentle movement videos" copy="Choose a level that feels safe today." />
     <section className="media-grid">{movementVideos.map((item) => <VideoCard item={item} key={item.title} />)}</section></>}
     {foodVideos.length > 0 && <><ContentHeading eyebrow="Nourish your day" title="Simple recipe ideas" copy="Healthy, low-effort meals chosen for your results." /><section className="media-grid">{foodVideos.map((item) => <VideoCard item={item} key={item.title} />)}</section></>}
-    <section className="report-ready"><div><span className="report-icon"><FileText /></span><div><p className="eyebrow">Take your plan with you</p><h2>{PAGES_MODE ? 'Keep a copy of your plan' : 'Your PDF report is ready'}</h2><p>{PAGES_MODE ? 'Use your browser’s Print option to save this plan as a PDF. Progress lasts only for this visit.' : dashboard.delivery?.email?.sent ? `We emailed a copy to ${dashboard.delivery.email.to}.` : 'Your PDF has been prepared. Add valid email settings to send it automatically.'}</p></div></div><div className="report-sheet" aria-hidden="true"><b>ACT</b><span>My wellness<br />report</span></div></section>
+    <section className="report-ready"><div><span className="report-icon"><FileText /></span><div><p className="eyebrow">Take your plan with you</p><h2>{PAGES_MODE ? 'Keep a copy of your plan' : 'Your PDF report is ready'}</h2><p>{PAGES_MODE ? 'Use your browser’s Print option to save this plan as a PDF. Progress lasts only for this visit.' : dashboard.delivery?.email?.sent ? `We emailed a copy to ${dashboard.delivery.email.to}.` : 'Your PDF has been prepared. Please retry email delivery in a moment.'}</p></div></div><div className="report-sheet" aria-hidden="true"><b>ACT</b><span>My wellness<br />report</span></div></section>
   </main>;
 }
 
-function MemberAccessCode({ code, emailed }) {
-  const [copied, setCopied] = useState(false);
-  async function copyCode() { await navigator.clipboard?.writeText(code); setCopied(true); window.setTimeout(() => setCopied(false), 1800); }
-  return <section className="member-code"><span><LockKeyhole /></span><div><p className="eyebrow">Your private progress access</p><h2>Keep this code for your next check</h2><p>{emailed ? 'It is also included in your report email.' : 'Keep it somewhere safe with the email address you used today.'}</p></div><button type="button" onClick={copyCode}><b>{code}</b><small>{copied ? 'Copied' : 'Copy code'}</small><Copy /></button></section>;
-}
 
 function ProgressPreview({ history, onViewProgress }) {
   const previous = history.at(-2); const latest = history.at(-1);
@@ -411,6 +433,20 @@ function ResourceCard({ item, postcode }) {
   return <article className="service-card"><ResourceIcon type={item.kind} icon={item.icon} /><div><small className="resource-category">{item.category}</small><h3>{item.name}</h3><p>{item.why}</p><div><a href={item.url} target="_blank" rel="noreferrer">{healthGuidance ? 'Read trusted guidance' : 'Visit website'} <ArrowRight /></a>{item.local_search && <a href={`https://www.google.com/maps/search/?api=1&query=${query}`} target="_blank" rel="noreferrer"><MapPin /> Search near me</a>}</div></div></article>;
 }
 function VideoCard({ item }) { return <a className="video-card" href={item.url} target="_blank" rel="noreferrer"><div className="video-image"><img src={item.thumbnail} alt="" /><span><Play /></span></div><div><small>{item.category === 'Food' ? 'Easy recipe' : 'Gentle movement'}</small><h3>{item.title}</h3><p>{item.why}</p><b>Watch on YouTube <ArrowRight /></b></div></a>; }
+function ReportDelivery({ dashboard }) {
+  const [delivery, setDelivery] = useState(dashboard.delivery);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  async function resend() {
+    setSending(true); setError('');
+    try { setDelivery(await privateReportRequest('/api/report/email', dashboard)); }
+    catch (err) { setError(err.message); }
+    finally { setSending(false); }
+  }
+  if (PAGES_MODE) return null;
+  return <section><DeliveryStatus delivery={delivery} /><button className="secondary-button" disabled={sending} onClick={resend}>{sending ? 'Sending…' : 'Email my latest report'}</button>{error && <p role="status">{error}</p>}</section>;
+}
+
 function DeliveryStatus({ delivery }) { if (!delivery) return null; const sent = delivery.email?.sent; return <div className={sent ? 'delivery-status sent' : 'delivery-status pending'}><FileText /><div><strong>{sent ? 'Report emailed' : 'PDF prepared'}</strong><span>{sent ? `A copy has been sent to ${delivery.email.to}.` : delivery.email?.reason || 'Email delivery is not configured yet.'}</span></div></div>; }
 
 function ResourceIcon({ type, icon }) { const key = icon || type; const Icon = { clinical: HeartPulse, movement: Activity, walking: Activity, sleep: Moon, nutrition: Salad, local: MapPin, social: Users, users: Users, learning: BookOpen, book: BookOpen, prevention: ShieldCheck, maintenance: HeartPulse, service: ShoppingBasket, shopping: ShoppingBasket, meal: Utensils, meal_delivery: Utensils, care: Home, home: Home, health_guidance: HeartPulse, heart: HeartPulse, finance: ShieldCheck }[key] || Sparkles; return <span className="card-icon"><Icon /></span>; }
