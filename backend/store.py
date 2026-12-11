@@ -92,11 +92,8 @@ class Store:
         identity = identity_hash(email, profile.get("postcode", ""))
         session = self.auth_get(member_access.get("session_token", ""), "session")
         if not session or session["identity_hash"] != identity:
-            raise MemberAccessRequired("Verify your email and postcode before taking this assessment.")
-        member = self._member_by_identity(email, profile.get("postcode", ""))
-        if not member:
-            raise MemberAccessRequired("Please verify your email again.")
-        member_id = member["member_id"]
+            raise MemberAccessRequired("Start this assessment again from the welcome screen.")
+        member_id = session["member_id"]
         vector_text = " ".join([
             ai_result["persona"],
             json.dumps(scores, sort_keys=True),
@@ -195,6 +192,26 @@ class Store:
                 del data["auth"][key]
                 self._write_local(data)
             return doc
+
+    def start_browser_account(self, email: str, postcode: str, token: str) -> tuple[dict, str]:
+        identity = identity_hash(email, postcode)
+        session = self.auth_get(token, "session")
+        if session and session["identity_hash"] == identity:
+            return session, token
+
+        # A matching identifier on its own never grants access to a previous account.
+        member_id = f"M-{uuid.uuid4().hex[:12]}"
+        member = {"member_id": member_id, "email_hash": email_hash(email),
+                  "identity_hash": f"{identity}:{member_id}",
+                  "created_at": datetime.now(timezone.utc).isoformat(), "latest_profile": {}}
+        if self.db is not None:
+            self.db.members.insert_one(member)
+        else:
+            self._save_member(member)
+        token = secrets.token_urlsafe(32)
+        session = {"kind": "session", "identity_hash": identity, "member_id": member_id}
+        self.auth_put(token, session, 30 * 24 * 3600)
+        return session, token
 
     def sign_in(self, email: str, postcode: str, password: str) -> dict:
         identity = identity_hash(email, postcode)

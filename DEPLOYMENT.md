@@ -48,7 +48,7 @@ member progress. Use synthetic data for the hosted test.
    [Render's Atlas connection guide](https://render.com/docs/connect-to-mongodb-atlas)
 5. Open `/api/health` on the Render URL and confirm HTTP 200 with
    `{"ok": true, "database": "mongodb"}`. Submit a synthetic assessment, then sign in
-   with its test email, postcode, and password after a service restart to verify
+   with its test email and postcode in the same browser after a service restart to verify
    that the assessment history persisted.
 
 The assessment works with the database connection alone. To enable Ask ACT, add
@@ -83,6 +83,6 @@ for the free report and accepts test-mode keys only.
 
 ## Account and progress rollout
 
-Staging needs no email provider. Test a new password sign-in, a returning assessment with different casing or postcode spacing, and a legacy sign-in with its original ACT code. Confirm that a free account sees the grey View Progress button and that active Stripe members can open their history. The API checks active membership before returning history.
+Staging needs no email provider. Test a first assessment without a password, then enter the same details in the same browser to reopen the report. In a fresh browser the same details must never reveal existing records. Confirm free members see grey View Progress and Take Another Check buttons, and active Stripe members can use both. The API checks membership for both operations.
 
 MongoDB uses a sparse unique composite identity hash index and TTL expiry for sessions. Sessions expire after two hours. Confirm database index permissions before rollout.

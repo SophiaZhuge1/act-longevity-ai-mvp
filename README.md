@@ -133,9 +133,9 @@ The current embeddings are deterministic local mock embeddings. Ask ACT uses the
 
 ## Longitudinal Progress
 
-Take Assessment uses the normalized email and postcode to identify an account. New users choose a password, which is stored as a salted scrypt hash. Returning users authenticate with their password. Existing members can sign in using their original ACT code with the matching email and postcode, preserving their assessment history and Stripe customer reference.
+Take Assessment opens a private browser account without asking for a password. A 30-day HTTP-only cookie and matching email and postcode reopen that browser’s report. Another browser starts a separate record and cannot claim older assessments or subscription access using contact details alone. Older records remain stored.
 
-Historical comparisons are available to active members. Each assessment remains a separate dated record. Reports can be saved using the browser’s Print option.
+The first assessment is free. Active Premium membership is required for repeat assessments and historical comparisons on the same account. Reports can be saved using the browser’s Print option.
 
 ## Ask ACT AI
 

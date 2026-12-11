@@ -5,7 +5,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPCookieProcessor
 from urllib.error import HTTPError
 from unittest.mock import patch
 
@@ -15,6 +15,7 @@ from store import Store
 
 class ReportFlowTests(unittest.TestCase):
     def setUp(self):
+        self.client = build_opener(HTTPCookieProcessor())
         self.temp = tempfile.TemporaryDirectory()
         self.patches = [patch('store.LOCAL_DB', Path(self.temp.name) / 'db.json'),
                         patch.dict(os.environ, {'MONGODB_URI': '', 'REQUIRE_MONGODB': 'false'}),
@@ -35,7 +36,7 @@ class ReportFlowTests(unittest.TestCase):
 
     def post(self, path, payload):
         request = Request(f'http://127.0.0.1:{self.server.server_port}{path}', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
-        try: response = urlopen(request)
+        try: response = self.client.open(request)
         except HTTPError as error: response = error
         return response.status, json.load(response)
 
@@ -70,3 +71,19 @@ class ReportFlowTests(unittest.TestCase):
             self.assertIn('recommendations', premium['premium'])
         self.assertEqual(self.post('/api/report/email', first)[0], 404)
         self.assertEqual(self.assessment({})[0], 409)
+
+    def test_passwordless_browser_does_not_claim_existing_history(self):
+        _, original = self.sign_in()
+        _, first = self.assessment(original)
+        identity = {'email': 'test@example.com', 'postcode': 'SW1A 1AA'}
+        self.assertIsNone(self.post('/api/members/browser', identity)[1]['report'])
+        status, fresh = self.assessment({})
+        self.assertEqual(status, 201)
+        self.assertNotEqual(fresh['user_id'], first['user_id'])
+        resumed = self.post('/api/members/browser', identity)[1]['report']
+        self.assertEqual(resumed['user_id'], fresh['user_id'])
+        self.assertEqual(self.assessment({})[0], 402)
+        with patch.object(app.billing, 'status', return_value={'active': True}):
+            self.assertEqual(self.assessment({})[0], 201)
+        self.client = build_opener(HTTPCookieProcessor())
+        self.assertIsNone(self.post('/api/members/browser', identity)[1]['report'])

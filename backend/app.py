@@ -7,6 +7,7 @@ import secrets
 import time
 from collections import defaultdict, deque
 from json import JSONDecodeError
+from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -106,6 +107,24 @@ class Handler(BaseHTTPRequestHandler):
             scores = score_answers(answers)
             self._send({"concerns": identified_concerns(answers, scores)})
             return
+        if parsed.path == "/api/members/browser":
+            if not allow_request(f"browser:{self.client_address[0]}", limit=30, window_seconds=900):
+                self._send({"error": "Too many requests. Please try again later."}, status=429)
+                return
+            try:
+                session, token = store.start_browser_account(payload.get("email", ""), payload.get("postcode", ""), self._browser_token())
+            except ValueError as exc:
+                self._send({"error": str(exc)}, status=400)
+                return
+            history = store.member_history(session["member_id"])
+            report = None
+            if history:
+                latest = store.member_report(session["member_id"], history[-1]["assessment_id"])
+                if latest:
+                    report = free_report(latest)
+            flags = "; Secure" if os.getenv("RENDER", "").lower() == "true" else ""
+            self._send({"report": report}, cookie=f"act_browser={token}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=2592000{flags}")
+            return
         if parsed.path == "/api/members/login":
             if not allow_request(f"login:{self.client_address[0]}", limit=20, window_seconds=900):
                 self._send({"error": "Too many sign-in attempts. Please wait 15 minutes."}, status=429)
@@ -133,11 +152,23 @@ class Handler(BaseHTTPRequestHandler):
             if consent.get("report") is not True or consent.get("legal") is not True:
                 self._send({"error": "Report and legal consent are required."}, status=400)
                 return
+            browser_token = self._browser_token()
+            access = {"session_token": browser_token} if browser_token else payload.get("member_access", {})
+            session = store.auth_get(access.get("session_token", ""), "session")
+            if session and store.member_history(session["member_id"]):
+                try:
+                    active = billing.status(session["member_id"])["active"]
+                except BillingError:
+                    self._send({"error": "Membership could not be checked. Try again shortly."}, status=503)
+                    return
+                if not active:
+                    self._send({"error": "Taking another check requires Premium membership."}, status=402)
+                    return
             selected_priorities = payload.get("selected_priorities", [])[:3]
             scores = score_answers(answers)
             ai_result = persona_and_recommendations(profile, answers, scores, selected_priorities)
             try:
-                record = store.create_user_record(profile, answers, scores, ai_result, consent, waitlist, payload.get("member_access"))
+                record = store.create_user_record(profile, answers, scores, ai_result, consent, waitlist, access)
             except (MemberAccessRequired, ValueError) as exc:
                 self._send({"error": str(exc)}, status=409)
                 return
@@ -239,9 +270,18 @@ class Handler(BaseHTTPRequestHandler):
         ready = store.storage_ready()
         self._send({"ok": ready, "database": store.storage_backend()}, status=200 if ready else 503)
 
-    def _send(self, data: dict, status: int = 200):
+    def _browser_token(self):
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        return cookie["act_browser"].value if "act_browser" in cookie else ""
+
+    def _send(self, data: dict, status: int = 200, cookie=None):
         body = b"" if status == 204 else json.dumps(data).encode("utf-8")
         self.send_response(status)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         allowed_origin = os.getenv("CORS_ORIGIN", "").strip()
         if allowed_origin:
             self.send_header("Access-Control-Allow-Origin", allowed_origin)

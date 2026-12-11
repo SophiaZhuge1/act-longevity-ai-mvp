@@ -37,7 +37,7 @@ function App() {
     name: '', postcode: '', dob: '', gender: '', marital_status: '', phone: '', address: '', country: 'United Kingdom',
     living_arrangement: '', care_support: '', employment_status: '', employment_sector: '',
   });
-  const [waitlist, setWaitlist] = useState({ join: true, email: '', organisation: '', interest_type: 'Individual' });
+  const [waitlist, setWaitlist] = useState({ join: false, email: '', organisation: '', interest_type: 'Individual' });
   const [consent, setConsent] = useState({ report: false, legal: false, analytics: false });
   const [stage, setStage] = useState('welcome');
   const [activeSection, setActiveSection] = useState(0);
@@ -47,7 +47,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [chatOpen, setChatOpen] = useState(false);
-  const [memberAccess, setMemberAccess] = useState({ email: '', postcode: '', password: '', session_token: '', authenticated: false });
+  const [retaking, setRetaking] = useState(false);
   const [history, setHistory] = useState([]);
   const [billingStatus, setBillingStatus] = useState(null);
   const canViewProgress = PAGES_MODE || billingStatus?.active === true;
@@ -69,7 +69,7 @@ function App() {
     if (!returning) return;
     const saved = savedBillingReport();
     if (!saved?.chat_token || !saved?.user_id) {
-      setNotice('Sign in with your email, postcode and password to reopen your report.');
+      setNotice('Enter your details on this browser to reopen your report.');
       clearBillingReturn();
       return;
     }
@@ -83,7 +83,7 @@ function App() {
         window.setTimeout(() => document.getElementById('membership')?.scrollIntoView(), 100);
       })
       .catch((error) => {
-        setNotice('We could not reopen your report. Sign in below with your email, postcode and password.');
+        setNotice('Enter your details on the browser you used for your assessment.');
         if (error.status === 403) clearBillingReturn();
       });
   }, [returning]);
@@ -117,11 +117,23 @@ function App() {
       setNotice('Please read and accept the ACT Terms and Conditions, Privacy Policy and Cookie Policy.');
       return;
     }
-    if (!PAGES_MODE && (!memberAccess.authenticated || memberAccess.email.trim().toLowerCase() !== waitlist.email.trim().toLowerCase() || memberAccess.postcode.replace(/\s/g, '').toUpperCase() !== profile.postcode.replace(/\s/g, '').toUpperCase())) {
-      setMemberAccess({ email: waitlist.email, postcode: profile.postcode, password: '', begin: true });
-      setNotice('Enter your password to continue. If this is your first check, choose a password.');
-      document.getElementById('member-sign-in')?.scrollIntoView({ behavior: 'smooth' });
-      return;
+    if (!PAGES_MODE) {
+      setBusy(true);
+      try {
+        const response = await apiFetch(`${API}/api/members/browser`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: waitlist.email, postcode: profile.postcode }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        if (data.report && !retaking) {
+          setDashboard(data.report); setBillingStatus(null); setStage('results'); setNotice('');
+          return;
+        }
+      } catch (error) {
+        setNotice(error.message || 'Unable to start the assessment. Please try again.');
+        return;
+      } finally { setBusy(false); }
     }
     setNotice('');
     setStage('assessment');
@@ -163,12 +175,13 @@ function App() {
       setNotice('Creating your personal wellness picture...');
       const response = await apiFetch(`${API}/api/assessments`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile: { ...profile, postcode: profile.postcode.toUpperCase() }, answers, selected_priorities: selectedPriorities, consent, waitlist, member_access: memberAccess.authenticated ? memberAccess : undefined }),
+        body: JSON.stringify({ profile: { ...profile, postcode: profile.postcode.toUpperCase() }, answers, selected_priorities: selectedPriorities, consent, waitlist }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Assessment failed: ${response.status}`);
       setBillingStatus(null);
       setDashboard(data);
+      setRetaking(false);
       setHistory(data.history || []);
 
       setStage('results');
@@ -179,32 +192,9 @@ function App() {
     } finally { setBusy(false); }
   }
 
-  async function openProgress(event) {
-    event.preventDefault();
-    try {
-      setBusy(true); setNotice('Opening your private progress record…');
-      const response = await apiFetch(`${API}/api/members/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(memberAccess) });
-      const data = await response.json();
-      if (!response.ok) {
-        setMemberAccess((current) => ({ ...current, password: '' }));
-        throw new Error(data.error || 'Please check your sign-in details.');
-      }
-      const { user_id, ...latestProfile } = data.latest_profile || {};
-      setProfile((current) => ({ ...current, ...(!memberAccess.begin ? latestProfile : {}), postcode: memberAccess.postcode }));
-      setWaitlist((current) => ({ ...current, email: memberAccess.email }));
-      setHistory(data.history || []);
-      setMemberAccess((current) => ({ ...current, password: '', session_token: data.session_token, authenticated: true }));
-      setBillingStatus(null);
-      setDashboard(data.report || null);
-      if (returning) clearBillingReturn();
-      setStage(memberAccess.begin ? 'assessment' : data.report ? 'results' : 'welcome');
-      setNotice('');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (error) { setNotice(error.message || 'We could not open your progress record.'); }
-    finally { setBusy(false); }
-  }
-
   function startRetake() {
+    if (!canViewProgress) return;
+    setRetaking(true);
     window.speechSynthesis?.cancel();
     setDashboard(null); setBillingStatus(null); setAnswers({}); setConcerns([]); setSelectedPriorities([]); setActiveSection(0);
     setConsent({ report: false, legal: false, analytics: false }); setStage('welcome');
@@ -221,12 +211,12 @@ function App() {
     <div className="site-shell">
       {PAGES_MODE && <div className="pages-banner">Browser edition · Your answers stay in this tab. Account access needs the full service.</div>}
       <Header stage={stage} progress={progress} answered={answeredCount} total={visibleQuestions.length} />
-      {stage === 'welcome' && <Welcome profile={profile} setProfile={setProfile} waitlist={waitlist} setWaitlist={setWaitlist} consent={consent} setConsent={setConsent} notice={notice} onBegin={beginAssessment} memberAccess={memberAccess} setMemberAccess={setMemberAccess} onOpenProgress={openProgress} busy={busy} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} />}
+      {stage === 'welcome' && <Welcome profile={profile} setProfile={setProfile} waitlist={waitlist} setWaitlist={setWaitlist} consent={consent} setConsent={setConsent} notice={notice} onBegin={beginAssessment} busy={busy} />}
 
       {stage === 'assessment' && <Assessment grouped={grouped} answers={answers} onAnswer={answerQuestion} activeSection={activeSection} setActiveSection={setActiveSection} notice={notice} onSubmit={preparePriorities} busy={busy} />}
       {stage === 'priorities' && <PrioritySelection concerns={concerns} selected={selectedPriorities} setSelected={setSelectedPriorities} notice={notice} busy={busy} onBack={() => { setStage('assessment'); setActiveSection(sectionOrder.length - 1); setNotice(''); }} onSubmit={submitAssessment} />}
-      {stage === 'progress' && canViewProgress && <ProgressDashboard history={visibleHistory} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(memberAccess.begin ? 'assessment' : dashboard ? 'results' : 'welcome')} />}
-      {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={startRetake} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
+      {stage === 'progress' && canViewProgress && <ProgressDashboard history={visibleHistory} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(dashboard ? 'results' : 'welcome')} />}
+      {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={canViewProgress ? startRetake : undefined} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
       {PAGES_MODE && dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
       <Footer />
     </div>
@@ -237,7 +227,7 @@ function Header({ stage, progress, answered, total }) {
   return <header className="header"><button className="brand" type="button" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}><span className="brand-mark">ACT</span><span><strong>Wellness Check</strong><small>Healthy Longevity</small></span></button><div className="header-status"><span><ShieldCheck size={18} /> Private wellness check</span>{stage === 'assessment' && <div className="header-progress" aria-label={`${answered} of ${total} questions answered`}><small>{answered} of {total} answered</small><i><b style={{ width: `${progress}%` }} /></i></div>}</div></header>;
 }
 
-function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConsent, notice, onBegin, memberAccess, setMemberAccess, onOpenProgress, busy, onViewProgress, history }) {
+function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConsent, notice, onBegin, busy }) {
   const update = (key) => (event) => setProfile({ ...profile, [key]: event.target.value });
   return <main>
     <section className="hero" id="top">
@@ -245,9 +235,8 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
       <div className="hero-visual" aria-hidden="true"><MiniRadar /><div><strong>Your whole-life view</strong><p>See strengths and opportunities together, not as isolated symptoms.</p></div></div>
     </section>
     <section className="steps-band" aria-label="How it works">{['Complete the check', 'Choose what matters most', 'Build your action plan'].map((step, index) => <div key={step}><b>0{index + 1}</b><span>{step}</span></div>)}</section>
-    {!PAGES_MODE && <ReturningAccess memberAccess={memberAccess} setMemberAccess={setMemberAccess} onSubmit={onOpenProgress} busy={busy} notice={notice} onViewProgress={onViewProgress} history={history} />}
     <section className="registration" id="registration">
-      <div className="registration-intro"><p className="eyebrow">Let’s begin</p><h2>Tell us a little about you</h2><p>Your age and home situation help us interpret your answers with more context. Your postcode is used to find suitable services and older-adult activities nearby.</p><div className="privacy-note"><ShieldCheck /><span>We only ask for details that help personalise your report. This is a wellness guide, not a diagnosis.</span></div></div>
+      <div className="registration-intro"><p className="eyebrow">Let’s begin</p><h2>Tell us a little about you</h2><p>Enter your details to start. Use the same browser and details to return to your report.</p><div className="privacy-note"><ShieldCheck /><span>We only ask for details that help personalise your report. This is a wellness guide, not a diagnosis.</span></div></div>
       <form className="registration-form" onSubmit={onBegin}>
         <h3>Your essential details</h3>
         <div className="form-grid">
@@ -262,7 +251,7 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
           <label>UK postcode<input value={profile.postcode} onChange={update('postcode')} autoComplete="postal-code" placeholder="For example, SW6 1LY" /><small>Used to find relevant support near you.</small></label>
           <label>Country<select value={profile.country} onChange={update('country')} autoComplete="country-name"><option>United Kingdom</option><option>Ireland</option><option>Other</option></select></label>
         </div>
-        <div className="form-divider"><span>About your life</span></div>
+        <details><summary>Optional details about your life</summary>
         <div className="form-grid profile-fields">
           <label>Gender<select value={profile.gender} onChange={update('gender')}><option value="">Choose one</option><option>Female</option><option>Male</option><option>Non-binary</option><option>Prefer not to say</option></select></label>
           <label>Marital status<select value={profile.marital_status} onChange={update('marital_status')}><option value="">Choose one</option><option>Single</option><option>Married</option><option>Partnered</option><option>Widowed</option><option>Divorced</option></select></label>
@@ -271,6 +260,7 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
           <label>Employment status<select value={profile.employment_status} onChange={update('employment_status')}><option value="">Choose one</option><option>Retired</option><option>Employed - full time</option><option>Employed - part time</option><option>Self-employed</option><option>Volunteering</option><option>Not currently working</option></select></label>
           <label>Main career sector<select value={profile.employment_sector} onChange={update('employment_sector')}><option value="">Choose one</option><option>Healthcare</option><option>Education</option><option>Public sector</option><option>Retail</option><option>Manufacturing</option><option>Finance</option><option>Homemaker</option><option>Other</option><option>Not applicable</option></select></label>
         </div>
+        </details>
         {!PAGES_MODE && <label className="check-row"><input type="checkbox" checked={waitlist.join} onChange={(event) => setWaitlist({ ...waitlist, join: event.target.checked })} /><span><strong>Keep me informed.</strong> Add me to the early list for ACT’s AI-powered Healthy Longevity support.</span></label>}
         <label className="check-row"><input type="checkbox" checked={consent.report} onChange={(event) => setConsent({ ...consent, report: event.target.checked })} /><span>{PAGES_MODE ? 'Use my answers in this browser to create my wellness plan. Nothing is emailed or saved to an account.' : 'I agree that ACT may use my answers to create my personal wellness report.'}</span></label>
         {!PAGES_MODE && <div className="check-row legal-consent"><input id="legal-consent" type="checkbox" checked={consent.legal} onChange={(event) => setConsent({ ...consent, legal: event.target.checked })} /><label htmlFor="legal-consent">I have read and agree to the <a href={`${import.meta.env.BASE_URL}legal/terms-and-conditions.pdf`} target="_blank" rel="noreferrer">Terms and Conditions</a>, and I acknowledge the <a href={`${import.meta.env.BASE_URL}legal/privacy-policy.pdf`} target="_blank" rel="noreferrer">Privacy Policy</a> and <a href={`${import.meta.env.BASE_URL}legal/cookie-policy.pdf`} target="_blank" rel="noreferrer">Cookie Policy</a>.</label></div>}
@@ -280,17 +270,6 @@ function Welcome({ profile, setProfile, waitlist, setWaitlist, consent, setConse
       </form>
     </section>
   </main>;
-}
-
-function ReturningAccess({ memberAccess, setMemberAccess, onSubmit, busy, notice, onViewProgress, history }) {
-  if (memberAccess.authenticated) return <section className="returning-access signed-in"><div><span className="returning-icon"><CheckCircle2 /></span><div><p className="eyebrow">Welcome back</p><h2>Your next check will join your progress timeline</h2><p>{history.length} previous assessment{history.length === 1 ? '' : 's'} available to compare.</p></div></div><ProgressButton onClick={onViewProgress} /></section>;
-  return <section className="returning-access" id="member-sign-in"><div className="returning-copy"><span className="returning-icon"><History /></span><div><p className="eyebrow">Your private ACT record</p><h2>Continue with your email and postcode</h2><p>Sign in with your password. New to ACT? Choose a password of at least 12 characters. Existing members can enter their original ACT code.</p></div></div><form onSubmit={onSubmit}>
-    <label>Email address<input type="email" required readOnly={memberAccess.begin} value={memberAccess.email} onChange={(event) => setMemberAccess({ ...memberAccess, email: event.target.value })} autoComplete="email" /></label>
-    <label>Postcode<input required readOnly={memberAccess.begin} value={memberAccess.postcode} onChange={(event) => setMemberAccess({ ...memberAccess, postcode: event.target.value })} autoComplete="postal-code" /></label>
-    <label>Password<input required type="password" minLength={12} maxLength={128} value={memberAccess.password || ''} onChange={(event) => setMemberAccess({ ...memberAccess, password: event.target.value })} /></label>
-    <button className="secondary-button" type="submit" disabled={busy}><LockKeyhole />{busy ? 'Signing in…' : 'Sign in and continue'}</button>
-    {notice && <p className="returning-notice" role="status">{notice}</p>}
-  </form></section>;
 }
 
 function Assessment({ grouped, answers, onAnswer, activeSection, setActiveSection, notice, onSubmit, busy }) {
@@ -325,7 +304,7 @@ function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, bi
   useEffect(() => () => window.speechSynthesis?.cancel(), []);
   function speak() { if (!('speechSynthesis' in window)) return; if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; } const recommendations = (premium?.recommendations || []).map((item) => `${item.title}. ${item.body}`).join(' '); const utterance = new SpeechSynthesisUtterance(`Hello ${dashboard.profile.name}. Here is your wellness summary. ${dashboard.persona} ${recommendations}`); utterance.rate = 0.86; utterance.pitch = 1.02; utterance.onend = () => setSpeaking(false); utterance.onerror = () => setSpeaking(false); setSpeaking(true); window.speechSynthesis.speak(utterance); }
   return <main className="results-page" ref={resultsRef} tabIndex="-1">
-    <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s wellness report</h1><p>Higher scores mean fewer needs were reported.</p></div><div className="results-actions"><ProgressButton onClick={onViewProgress} /><button className="secondary-button" type="button" onClick={onRestart}>Take another check</button></div></section>
+    <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s wellness report</h1><p>Higher scores mean fewer needs were reported.</p></div><div className="results-actions"><ProgressButton onClick={onViewProgress} /><ProgressButton onClick={onRestart} label="Take another check" /></div></section>
     <section className="result-score-row">{scoreMeta.map(([key, label, Icon, colour]) => <div className={`result-score ${colour}`} key={key}><Icon /><span>{label}</span><strong>{dashboard.scores[key]}</strong><small>/100</small></div>)}</section>
     <section className="results-overview"><article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article><article className="summary-card"><p className="eyebrow">Your personal summary</p><h2>{summaryHeadline(dashboard.scores)}</h2><p>{dashboard.persona}</p><div className="priority-list">{chosen.length ? chosen.map((item, index) => <div key={item.id}><span>{index + 1}</span><p><strong>{item.title}</strong><small>Your choice</small></p></div>) : sortedScores.slice(0, 3).map(([key, label], index) => <div key={key}><span>{index + 1}</span><p><strong>{label}</strong><small>{dashboard.scores[key]} / 100</small></p></div>)}</div><button className="listen-button" type="button" onClick={speak}>{speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my summary'}</button></article></section>
     {onViewProgress && history.length > 1 && <ProgressPreview history={history} onViewProgress={onViewProgress} />}
@@ -345,11 +324,11 @@ function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, bi
 }
 
 
-function ProgressButton({ onClick }) {
+function ProgressButton({ onClick, label = "View progress" }) {
   return <span className="progress-control">
     <button className="secondary-button" type="button" aria-disabled={!onClick}
-      aria-label={!onClick ? 'View progress. Available with Premium membership.' : undefined}
-      onClick={onClick}><History /> View progress</button>
+      aria-label={!onClick ? `${label}. Available with Premium membership.` : undefined}
+      onClick={onClick}>{label}</button>
     {!onClick && <span className="progress-tooltip" aria-hidden="true">Available with Premium membership</span>}
   </span>;
 }
