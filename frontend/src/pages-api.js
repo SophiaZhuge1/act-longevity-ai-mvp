@@ -17,7 +17,7 @@ async function scoringRuntime() {
     const python = await window.loadPyodide();
     python.FS.writeFile('/home/pyodide/act_scoring.py', scoringSource);
     python.FS.writeFile('/home/pyodide/act_resources.py', resourcesSource);
-    await python.runPythonAsync('import json\nfrom act_scoring import sanitise_answers, score_answers, identified_concerns, persona_and_recommendations\nfrom act_resources import resources_for');
+    await python.runPythonAsync('import json\nfrom act_scoring import sanitise_answers, score_answers, identified_concerns, persona_and_recommendations, wellness_profile, wellness_summary\nfrom act_resources import resources_for');
     return python;
   })().catch(error => { runtimePromise = undefined; throw error; });
   return runtimePromise;
@@ -43,6 +43,8 @@ act_result = {'concerns': identified_concerns(act_answers, act_scores)} if '${pa
     'profile': act_profile,
     'scores': act_scores,
     **persona_and_recommendations(act_profile, act_answers, act_scores, act_request.get('selected_priorities', [])),
+    'persona': wellness_summary(act_scores),
+    'wellness_profile': wellness_profile(act_answers),
     'resources': resources_for(act_scores, act_profile.get('postcode', ''), act_answers),
 }
 json.dumps(act_result)

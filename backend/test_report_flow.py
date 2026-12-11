@@ -87,3 +87,22 @@ class ReportFlowTests(unittest.TestCase):
             self.assertEqual(self.assessment({})[0], 201)
         self.client = build_opener(HTTPCookieProcessor())
         self.assertIsNone(self.post('/api/members/browser', identity)[1]['report'])
+
+    def test_opening_profile_is_shared_and_excludes_inapplicable_answers(self):
+        from scoring import PROFILE_TOPICS, QUESTIONS
+        covered = [key for _, topics in PROFILE_TOPICS for key in topics]
+        self.assertCountEqual(covered, [question["id"] for question in QUESTIONS])
+        record = {
+            "scores": {"wellbeing": 66},
+            "answers": {"hearing_problem": "Yes", "regular_exercise": "Yes",
+                        "falls_3_months": "No", "falls_get_up": "Yes", "gds_empty": "Yes"},
+            "recommendations": [{"title": "Premium only"}],
+        }
+        report = app.free_report(record)
+        summary = " ".join(section["text"] for section in report["wellness_profile"])
+        self.assertIn("hearing difficulties", summary)
+        self.assertIn("regular exercise", summary)
+        self.assertIn("no falls", summary)
+        self.assertNotIn("getting up", summary)
+        self.assertNotIn("life is empty", summary)
+        self.assertNotIn("recommendations", report)

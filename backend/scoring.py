@@ -216,6 +216,93 @@ PUBLIC_SCORE_LABELS = {
 }
 
 
+# Each pair describes the person's Yes and No answers in plain language.
+PROFILE_TOPICS = (
+    ("Physical health and prevention", {
+        "vision_problem": ("vision difficulties", "no vision difficulties"),
+        "hearing_problem": ("hearing difficulties", "no hearing difficulties"),
+        "teeth_problem": ("dental problems", "no dental problems"),
+        "foot_problem": ("foot problems", "no foot problems"),
+        "diet_concern": ("concerns about diet or nutrition", "no concerns about diet or nutrition"),
+        "lost_3kg": ("unintentional weight loss of 3 kg in the past three months", "no unintentional weight loss of 3 kg in the past three months"),
+        "regular_exercise": ("regular exercise", "no regular exercise"),
+        "vaccinations": ("vaccinations up to date", "vaccinations not up to date"),
+        "bp_checked": ("a blood pressure check in the last year", "no blood pressure check in the last year"),
+    }),
+    ("Falls and daily independence", {
+        "falls_3_months": ("a fall in the past three months", "no falls in the past three months"),
+        "falls_frequency": ("two or more falls in that period", "fewer than two falls in that period"),
+        "falls_get_up": ("difficulty getting up after a fall", "no difficulty getting up after a fall"),
+        "shopping": ("being able to shop", "difficulty doing your shopping"),
+        "dressing": ("being able to dress yourself", "difficulty dressing yourself"),
+        "bathing": ("being able to bathe or shower on your own", "difficulty bathing or showering on your own"),
+        "incontinence": ("bladder problems on most days", "no bladder problems on most days"),
+        "toileting": ("being able to use the toilet or commode", "difficulty using the toilet or commode"),
+        "transfers": ("being able to move from bed to chair", "difficulty moving from bed to chair"),
+        "indoors": ("being able to get around indoors", "difficulty getting around indoors"),
+    }),
+    ("Home and finances", {
+        "accommodation_problem": ("problems with where you live", "no problems with where you live"),
+        "accommodation_safe": ("concerns about safety or security at home", "no concerns about safety or security at home"),
+        "accommodation_suitable": ("concerns about the condition of your home", "no concerns about the condition of your home"),
+        "accommodation_access": ("concerns about your home's location", "no concerns about your home's location"),
+        "accommodation_warmth": ("concerns about housing costs", "no concerns about housing costs"),
+        "accommodation_maintenance": ("concerns about repairs or maintenance", "no concerns about repairs or maintenance"),
+        "accommodation_stability": ("concerns about living independently at home", "no concerns about living independently at home"),
+        "finance_problem": ("financial difficulties", "no financial difficulties"),
+        "finance_essentials": ("making ends meet each month", "difficulty making ends meet each month"),
+        "finance_unexpected": ("being able to manage your finances", "difficulty managing your finances"),
+    }),
+    ("Social life, sleep and pain", {
+        "participation_ok": ("being able to take part in activities that matter to you", "difficulty taking part in activities that matter to you"),
+        "lonely": ("often feeling lonely", "not often feeling lonely"),
+        "sleep_trouble": ("sleep difficulties in the last month", "no sleep difficulties in the last month"),
+        "moderate_pain": ("moderate or severe pain on most days", "no moderate or severe pain on most days"),
+    }),
+    ("Mood and interests", {
+        "down_depressed": ("often feeling down, depressed or hopeless in the past month", "not often feeling down, depressed or hopeless in the past month"),
+        "little_interest": ("often having little interest or pleasure in things in the past month", "not often losing interest or pleasure in things in the past month"),
+        "gds_satisfied": ("feeling generally satisfied with life", "not feeling generally satisfied with life"),
+        "gds_dropped_activities": ("giving up many activities or interests", "not giving up many activities or interests"),
+        "gds_empty": ("feeling that life is empty", "not feeling that life is empty"),
+        "gds_bored": ("often feeling bored", "not often feeling bored"),
+        "gds_good_spirits": ("usually being in good spirits", "not usually being in good spirits"),
+        "gds_afraid": ("worrying that something bad might happen", "not worrying that something bad might happen"),
+        "gds_happy": ("feeling happy most of the time", "not feeling happy most of the time"),
+        "gds_helpless": ("often feeling helpless", "not often feeling helpless"),
+        "gds_stay_home": ("preferring to stay at home", "not preferring to stay at home"),
+        "gds_memory": ("feeling you have more memory difficulties than most people", "not feeling you have more memory difficulties than most people"),
+        "gds_wonderful_alive": ("feeling it is wonderful to be alive", "not feeling it is wonderful to be alive"),
+        "gds_worthless": ("feeling worthless at times", "not feeling worthless"),
+        "gds_energy": ("feeling full of energy", "not feeling full of energy"),
+        "gds_hopeless": ("feeling that your situation is hopeless", "not feeling that your situation is hopeless"),
+        "gds_better_off": ("feeling most people are better off than you", "not feeling most people are better off than you"),
+    }),
+    ("Memory and thinking", {
+        "forgetting": ("forgetting things more than usual in the past year", "no increase in forgetting things in the past year"),
+        "confused_day_place": ("sometimes feeling confused about the day or where you are", "no reported confusion about the day or where you are"),
+        "memory_concern_other": ("someone close raising a concern about your memory or thinking", "no concerns raised by someone close about your memory or thinking"),
+    }),
+)
+
+
+def wellness_profile(answers: dict) -> list[dict]:
+    """Summarise only valid answers to questions that applied to this check."""
+    answers = sanitise_answers(answers)
+    sections = []
+    for title, topics in PROFILE_TOPICS:
+        details = [
+            yes if answers[key] == "Yes" else no
+            for key, (yes, no) in topics.items()
+            if answers.get(key) in ("Yes", "No")
+        ]
+        if details:
+            # Short sentences are easier to scan and listen to than one long list.
+            sentences = ["You reported " + "; ".join(details[i:i + 3]) + "." for i in range(0, len(details), 3)]
+            sections.append({"title": title, "text": " ".join(sentences)})
+    return sections
+
+
 def wellness_summary(scores: dict) -> str:
     ranked = sorted(
         (key for key in PUBLIC_SCORE_LABELS if key in scores),

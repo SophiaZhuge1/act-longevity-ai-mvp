@@ -22,7 +22,7 @@ from ai_chat import ChatUnavailable, ai_available, answer_question
 from local_resources import resources_for
 from scoring import (
     ABILITY_OPTIONS, QUESTIONS, identified_concerns, persona_and_recommendations,
-    sanitise_answers, score_answers, wellness_summary,
+    sanitise_answers, score_answers, wellness_profile, wellness_summary,
 )
 from store import MemberAccessRequired, Store
 
@@ -367,6 +367,7 @@ def free_report(record: dict) -> dict:
             "chat_token",
         ) if key in record},
         "persona": wellness_summary(record.get("scores", {})),
+        "wellness_profile": wellness_profile(record.get("answers") or {}),
     }
 
 
