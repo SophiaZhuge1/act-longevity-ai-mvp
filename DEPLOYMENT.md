@@ -48,13 +48,11 @@ member progress. Use synthetic data for the hosted test.
    [Render's Atlas connection guide](https://render.com/docs/connect-to-mongodb-atlas)
 5. Open `/api/health` on the Render URL and confirm HTTP 200 with
    `{"ok": true, "database": "mongodb"}`. Submit a synthetic assessment, then sign in
-   by verifying its test email with the same postcode after a service restart to verify
+   with its test email, postcode, and password after a service restart to verify
    that the assessment history persisted.
 
 The assessment works with the database connection alone. To enable Ask ACT, add
-`OPENAI_API_KEY` in the Render service's environment. On Render Free, Gmail SMTP
-on port 587 is blocked, so report email requires a separate delivery setup.
-[Render Free limits](https://render.com/docs/free)
+`OPENAI_API_KEY` in the Render service's environment. 
 
 Existing local JSON records stay local. Any transfer of those records requires a
 separate migration.
@@ -83,12 +81,8 @@ for the free report and accepts test-mode keys only.
    Members can still access the assessment-based recommendations while live AI is
    unavailable.
 
-## Verified identity and report email rollout
+## Account and progress rollout
 
-Set `RESEND_API_KEY` and `EMAIL_FROM` in Render Environment before deploying this change. `EMAIL_FROM` must use a verified sender/domain. Do not put credentials in Git or Vite variables. The email provider must be ready because new and returning assessments require mailbox verification.
+Staging needs no email provider. Test a new password sign-in, a returning assessment with different casing or postcode spacing, and a legacy sign-in with its original ACT code. Confirm that a free account sees the grey View Progress button and that active Stripe members can open their history. The API checks active membership before returning history.
 
-On startup, the app replaces the old unique email-only index with a sparse unique composite-identity hash index and creates TTL expiry on authentication records. Existing member IDs, report tokens, assessments and Stripe customers are retained. Matching legacy identities are migrated only after mailbox verification. Take a database backup before rollout; confirm database index-management permissions. A changed postcode starts a separate history and does not transfer membership automatically.
-
-Verification codes expire after 10 minutes and one attempt; sessions expire after two hours. Challenges/sessions are stored as hashes in MongoDB and survive instance restarts. Request limits are per instance; use a shared edge rate limit before scaling beyond staging. Raw email remains in the private assessment for requested report delivery and is independent of waitlist consent.
-
-Validation: `python3 -m unittest discover -s backend -v` runs unit and HTTP workflow tests with fixture email/Stripe providers. `npm run build` checks the frontend build. Before calling deployment complete, test a real verification email, two assessments with equivalent email/postcode formatting, a free report attachment, a paid report attachment, and rejected unauthenticated history access on the live staging URL. Provider acceptance alone is not inbox-delivery proof.
+MongoDB uses a sparse unique composite identity hash index and TTL expiry for sessions. Sessions expire after two hours. Confirm database index permissions before rollout.

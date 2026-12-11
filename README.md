@@ -12,7 +12,6 @@ Early implementation of the ACT Assess free taster and Healthy Longevity report.
 - 5-dimension Healthy Longevity spider-gram covering Staying Healthy, Independence, Wellbeing, Social Resources and Clinical Risk.
 - Summary report ordered by significant clinical risks, the person's chosen priorities, prevention opportunities and other practical support.
 - Consent capture, waitlist capture and anonymised population analytics storage.
-- PDF report generation and optional email delivery when SMTP is configured.
 - Health persona and practical recommendation generation for the later premium AI support flow.
 - Postcode-aware local resources plus dedicated gentle movement and healthy recipe video sections.
 - Friendly text-to-speech summary and profile-grounded Ask ACT AI follow-up chat (requires an OpenAI API key).
@@ -134,11 +133,9 @@ The current embeddings are deterministic local mock embeddings. Ask ACT uses the
 
 ## Longitudinal Progress
 
-Take Assessment verifies the person's mailbox using an eight-digit, single-use email code (10-minute expiry). The resulting session lasts two hours. Email and postcode identify a record; they do not authenticate access by themselves. No permanent ACT access code is needed.
+Take Assessment uses the normalized email and postcode to identify an account. New users choose a password, which is stored as a salted scrypt hash. Returning users authenticate with their password. Existing members can sign in using their original ACT code with the matching email and postcode, preserving their assessment history and Stripe customer reference.
 
-Identity is SHA-256 of a canonical JSON pair containing the trimmed, lowercased email and the uppercase postcode with whitespace removed. A unique MongoDB identity index prevents duplicate members. These hashes are pseudonymous identifiers, not anonymous data. Changing postcode creates a separate identity; it does not silently merge histories.
-
-After verification, matching legacy members are migrated using their existing email hash and latest profile postcode. Member IDs, assessment links and Stripe customer references are preserved. Missing or ambiguous postcode matches are not automatically claimed. Each new assessment remains a separate dated record. History and report access require verification or a private report token.
+Historical comparisons are available to active members. Each assessment remains a separate dated record. Reports can be saved using the browser’s Print option.
 
 ## Ask ACT AI
 
@@ -155,14 +152,6 @@ ACT_ADMIN_API_KEY=a_long_random_admin_secret
 Without an OpenAI key, the assessment still works, but Ask ACT clearly shows that AI is unavailable. The key belongs only on the backend; never put it in a `VITE_` variable or commit `.env`. The `GET /api/users` routes require the `X-Admin-Key` header matching `ACT_ADMIN_API_KEY`. Older assessments need to be retaken to receive a chat access token.
 
 This is a wellness guide, not a diagnostic or emergency service. Clinical review, access control, privacy assessment, retention rules and evaluation with representative older adults are needed before public release.
-
-## Emailing PDF Reports
-
-Completed assessments send a PDF with five wellness scores and a spider chart. Free reports contain the basic summary, clinical flags, selected priorities and membership invitation. Active Stripe members receive comprehensive personalised recommendations, support priorities and prevention opportunities. Subscription status is checked server-side for every delivery; client tier flags are ignored.
-
-On Render Free, configure `RESEND_API_KEY` and `EMAIL_FROM` (a sender verified with Resend) for HTTPS delivery. Existing authenticated SMTP remains supported on hosts permitting SMTP: `SMTP_HOST`, `SMTP_PORT` (587 STARTTLS or 465 TLS), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`. Credentials stay server-side. Report email is independent of marketing waitlist consent.
-
-Email failures are shown without provider secrets. The report screen offers **Email my latest report**, which also delivers the full report after subscribing. Temporary PDF files are deleted after delivery attempts. Provider acceptance is reported as sent; inbox arrival must be verified separately.
 
 ## Deploy To Render
 
@@ -191,15 +180,12 @@ When ready, add:
 - `OPENAI_API_KEY` for Ask ACT's profile-grounded follow-up answers. The assessment report and mock embeddings remain deterministic.
 - A local search provider key such as Google Places, SerpAPI, or Bing Search for postcode-based services.
 - MongoDB Atlas connection string for hosted database and vector search.
-- SMTP credentials for PDF report and waitlist email delivery.
 
 ## Backend Endpoints
 
 - `GET /api/questions`
 - `POST /api/assessments`
-- `POST /api/members/request`
-- `POST /api/members/verify`
-- `POST /api/report/email`
+- `POST /api/members/login`
 - `GET /api/users`
 - `GET /api/users/{user_id}`
 - `GET /api/local-resources?user_id=...`

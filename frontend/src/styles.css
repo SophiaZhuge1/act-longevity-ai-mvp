@@ -542,3 +542,8 @@ button svg, a svg { flex-shrink: 0; }
 @media (max-width: 559px) {
   .membership-panel .primary-button, .membership-panel .secondary-button { width: 100%; justify-content: center; }
 }
+
+.progress-control { position: relative; display: inline-flex; }
+.progress-control button[aria-disabled="true"] { background: #ededed; color: #555; border-color: #bcbcbc; cursor: default; }
+.progress-tooltip { display: none; position: absolute; z-index: 5; bottom: calc(100% + .35rem); right: 0; width: max-content; max-width: 14rem; padding: .4rem .65rem; border-radius: .4rem; background: #26343a; color: #fff; font-size: .85rem; }
+.progress-control:hover .progress-tooltip, .progress-control:focus-within .progress-tooltip { display: block; }

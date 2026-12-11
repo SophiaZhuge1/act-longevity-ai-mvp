@@ -119,7 +119,6 @@ class Store:
             "identified_concerns": ai_result.get("identified_concerns", []),
             "selected_priorities": ai_result.get("selected_priorities", []),
             "consent": {**consent, "captured_at": now},
-            "report_email": email,
             "waitlist": {**waitlist, "captured_at": now} if waitlist.get("join") else {"join": False},
             "created_at": now,
             "chat_token_hash": hashlib.sha256(chat_token.encode("utf-8")).hexdigest(),
@@ -166,7 +165,6 @@ class Store:
             self._write_local(data)
         self._update_member_profile(member_id, profile)
         result = {**record, "chat_token": chat_token}
-        result["history"] = self.member_history(member_id)
         return result
 
     def auth_put(self, token: str, value: dict, ttl: int) -> None:
@@ -198,26 +196,42 @@ class Store:
                 self._write_local(data)
             return doc
 
-    def verified_member(self, email: str, postcode: str) -> dict:
+    def sign_in(self, email: str, postcode: str, password: str) -> dict:
         identity = identity_hash(email, postcode)
+        if not isinstance(password, str) or not 12 <= len(password) <= 128:
+            raise ValueError("Enter a password of 12 to 128 characters.")
         with self.auth_lock:
-            member = self._member_by_identity(email, postcode)
-            if not member:
+            member = self._member_by_identity(email, postcode, migrate=False)
+            if member:
+                saved = member.get("password_hash")
+                if saved:
+                    salt, digest = saved.split(":")
+                    valid = secrets.compare_digest(password_digest(password, salt), digest)
+                else:
+                    legacy = hashlib.sha256(password.strip().upper().encode()).hexdigest()
+                    valid = secrets.compare_digest(member.get("access_code_hash", ""), legacy)
+                if not valid:
+                    raise MemberAccessRequired("Those sign-in details did not match.")
+            else:
+                salt = secrets.token_hex(16)
                 member = {"member_id": f"M-{uuid.uuid4().hex[:12]}",
                           "identity_hash": identity, "email_hash": email_hash(email),
+                          "password_hash": f"{salt}:{password_digest(password, salt)}",
                           "created_at": datetime.now(timezone.utc).isoformat(), "latest_profile": {}}
                 if self.db is not None:
-                    self.db.members.update_one({"identity_hash": identity}, {"$setOnInsert": member}, upsert=True)
-                    member = self.db.members.find_one({"identity_hash": identity}, {"_id": 0})
+                    result = self.db.members.update_one({"identity_hash": identity}, {"$setOnInsert": member}, upsert=True)
+                    if result.upserted_id is None:
+                        raise MemberAccessRequired("Please try signing in again.")
                 else:
                     self._save_member(member)
+            if "identity_hash" not in member:
+                member = self._member_by_identity(email, postcode)
             token = secrets.token_urlsafe(32)
             self.auth_put(token, {"kind": "session", "identity_hash": identity, "member_id": member["member_id"]}, 7200)
             return {"session_token": token, "member_id": member["member_id"],
-                    "latest_profile": member.get("latest_profile", {}),
-                    "history": self.member_history(member["member_id"])}
+                    "latest_profile": member.get("latest_profile", {})}
 
-    def _member_by_identity(self, email: str, postcode: str) -> dict | None:
+    def _member_by_identity(self, email: str, postcode: str, migrate=True) -> dict | None:
         identity = identity_hash(email, postcode)
         if self.db is not None:
             member = self.db.members.find_one({"identity_hash": identity}, {"_id": 0})
@@ -228,11 +242,13 @@ class Store:
             candidates = [m for m in members if m.get("email_hash") == email_hash(email) and not m.get("identity_hash")]
         if member:
             return member
-        # Only migrate after mailbox verification, and only an exact postcode match.
+        # Only migrate an exact legacy match after credential verification.
         matches = [m for m in candidates if normalise_postcode(m.get("latest_profile", {}).get("postcode", "")) == normalise_postcode(postcode)]
         if len(matches) == 1:
-            member = {**matches[0], "identity_hash": identity}
-            self._save_member(member)
+            member = matches[0]
+            if migrate:
+                member = {**member, "identity_hash": identity}
+                self._save_member(member)
             return member
         return None
 
@@ -459,3 +475,7 @@ def identity_hash(email: str, postcode: str) -> str:
     if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or not re.fullmatch(r"[A-Z0-9]{3,10}", postcode):
         raise ValueError("Enter a valid email address and postcode.")
     return hashlib.sha256(json.dumps([email, postcode], separators=(",", ":")).encode()).hexdigest()
+
+
+def password_digest(password: str, salt: str) -> str:
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()

@@ -43,7 +43,7 @@ class LongitudinalStoreTests(unittest.TestCase):
         self.directory.cleanup()
 
     def access(self, email="jane@example.com", postcode="SW1A 1AA"):
-        return self.store.verified_member(email, postcode)
+        return self.store.sign_in(email, postcode, "fixture password")
 
     def create(self, access, profile=PROFILE, waitlist=WAITLIST):
         return self.store.create_user_record(profile, {}, SCORES, AI_RESULT, waitlist=waitlist, member_access=access)
@@ -53,9 +53,9 @@ class LongitudinalStoreTests(unittest.TestCase):
         login = self.access(" JANE@example.com ", " sw1a1aa ")
         second = self.create(login)
         self.assertEqual(first["member_id"], second["member_id"])
-        self.assertEqual(len(second["history"]), 2)
+        self.assertEqual(len(self.store.member_history(second["member_id"])), 2)
         self.assertNotIn("member_access_code", first)
-        self.assertEqual(first["report_email"], WAITLIST["email"])
+        self.assertNotIn("report_email", first)
         self.assertNotIn("email", first["waitlist"])
 
     def test_no_history_without_verification(self):
@@ -74,12 +74,14 @@ class LongitudinalStoreTests(unittest.TestCase):
         first = self.create(self.access())
         second = self.create(self.access(postcode="E1 1AA"), profile={**PROFILE, "postcode": "E1 1AA"})
         self.assertNotEqual(first["member_id"], second["member_id"])
-        self.assertEqual(len(second["history"]), 1)
+        self.assertEqual(len(self.store.member_history(second["member_id"])), 1)
 
     def test_legacy_member_migration_preserves_billing_and_history(self):
         from store import email_hash
-        self.store._save_member({"member_id": "legacy", "email_hash": email_hash(WAITLIST["email"]), "latest_profile": PROFILE, "stripe_customer_id": "cus_existing"})
-        access = self.access()
+        self.store._save_member({"member_id": "legacy", "email_hash": email_hash(WAITLIST["email"]), "latest_profile": PROFILE, "stripe_customer_id": "cus_existing", "access_code_hash": __import__("hashlib").sha256(b"ACT-ABCD-2345").hexdigest()})
+        with self.assertRaises(MemberAccessRequired):
+            self.access()
+        access = self.store.sign_in(WAITLIST["email"], PROFILE["postcode"], "ACT-ABCD-2345")
         self.assertEqual(access["member_id"], "legacy")
         self.assertEqual(self.store.billing_customer("legacy"), "cus_existing")
 
