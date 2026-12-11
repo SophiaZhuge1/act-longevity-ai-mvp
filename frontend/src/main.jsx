@@ -217,7 +217,7 @@ function App() {
       {stage === 'priorities' && <PrioritySelection concerns={concerns} selected={selectedPriorities} setSelected={setSelectedPriorities} notice={notice} busy={busy} onBack={() => { setStage('assessment'); setActiveSection(sectionOrder.length - 1); setNotice(''); }} onSubmit={submitAssessment} />}
       {stage === 'progress' && canViewProgress && <ProgressDashboard history={visibleHistory} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(dashboard ? 'results' : 'welcome')} />}
       {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={canViewProgress ? startRetake : undefined} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
-      {PAGES_MODE && dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
+      {stage === 'results' && dashboard && (PAGES_MODE || billingStatus?.active) && <HealthChat key={dashboard.user_id} dashboard={{ ...dashboard, ...billingStatus?.premium }} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
       <Footer />
     </div>
   );

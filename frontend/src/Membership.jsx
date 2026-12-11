@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, LockKeyhole, Sparkles } from 'lucide-react';
+import { CheckCircle2, LockKeyhole } from 'lucide-react';
 import { apiFetch } from './pages-api.js';
 
 const API = import.meta.env.VITE_API_URL || '';
@@ -49,8 +49,6 @@ export default function Membership({ report, status, setStatus, returning }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [checked, setChecked] = useState(false);
-  const [aiConsent, setAiConsent] = useState(false);
-  const [answer, setAnswer] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -90,26 +88,6 @@ export default function Membership({ report, status, setStatus, returning }) {
     } catch (err) {
       if (err.status === 409) await refreshStatus();
       setError(err.message);
-      setBusy('');
-    }
-  }
-
-  async function generateRecommendations() {
-    setError('');
-    setBusy('ai');
-    try {
-      const result = await privateReportRequest('/api/chat', report, {
-        message: 'Based on this wellness check and my priorities, what are one or two practical steps I can take this week? Explain which results informed each suggestion.',
-        ai_consent: true,
-      });
-      setAnswer(result.answer);
-    } catch (err) {
-      if (err.status === 402) {
-        setAnswer('');
-        await refreshStatus();
-      }
-      setError(err.message);
-    } finally {
       setBusy('');
     }
   }
@@ -156,19 +134,6 @@ export default function Membership({ report, status, setStatus, returning }) {
           {busy === 'status' ? 'Checking…' : 'Check membership status'}
         </button>
       )}
-      {status?.active && status.premium?.ai_available && (
-        <div className="membership-ai">
-          <h3>Ask ACT for a personalised AI plan</h3>
-          <label><input type="checkbox" checked={aiConsent} onChange={(event) => setAiConsent(event.target.checked)} />
-            <span>I agree to share relevant answers, scores and my postcode area with OpenAI to generate my suggestions.</span>
-          </label>
-          <button type="button" className="primary-button" onClick={generateRecommendations} disabled={!aiConsent || !!busy}>
-            <Sparkles size={18} /> {busy === 'ai' ? 'Preparing your plan…' : 'Generate my next steps'}
-          </button>
-          {answer && <p className="membership-answer" role="status">{answer}</p>}
-        </div>
-      )}
-      {status?.active && !status.premium?.ai_available && <p>Live AI suggestions are currently unavailable. Your tailored wellness recommendations are below.</p>}
     </section>
   );
 }
