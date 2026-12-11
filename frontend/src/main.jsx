@@ -7,7 +7,6 @@ import {
   TrendingDown, TrendingUp, Users, Utensils, Volume2, X,
 } from 'lucide-react';
 import './styles.css';
-import Marketplace from './Marketplace.jsx';
 import HealthChat from './HealthChat.jsx';
 import Membership, { checkoutReturn, clearBillingReturn, privateReportRequest, savedBillingReport } from './Membership.jsx';
 import { apiFetch, PAGES_MODE } from './pages-api.js';
@@ -32,7 +31,6 @@ function questionIsVisible(question, answers) {
   return question.show_if_mode === 'any' ? matches.some(Boolean) : matches.every(Boolean);
 }
 function App() {
-  const [activeTab, setActiveTab] = useState('wellness');
   const [questions, setQuestions] = useState([]);
   const [answers, setAnswers] = useState({});
   const [profile, setProfile] = useState({
@@ -223,9 +221,6 @@ function App() {
     <div className="site-shell">
       {PAGES_MODE && <div className="pages-banner">Browser edition · Your answers stay in this tab. Account access needs the full service.</div>}
       <Header stage={stage} progress={progress} answered={answeredCount} total={visibleQuestions.length} />
-      <nav className="app-tabs" aria-label="Main navigation">{[['wellness', HeartPulse, 'Wellness'], ['insurance', ShieldCheck, 'Insurance'], ['shopping', ShoppingBasket, 'Shopping']].map(([id, Icon, label]) => <button key={id} type="button" aria-current={activeTab === id ? 'page' : undefined} className={activeTab === id ? 'active' : ''} onClick={() => setActiveTab(id)}><Icon size={21} />{label}</button>)}</nav>
-      {activeTab !== 'wellness' && <Marketplace tab={activeTab} profile={profile} setProfile={setProfile} answers={answers} onProfile={() => setActiveTab('wellness')} />}
-      <div hidden={activeTab !== 'wellness'}>
       {stage === 'welcome' && <Welcome profile={profile} setProfile={setProfile} waitlist={waitlist} setWaitlist={setWaitlist} consent={consent} setConsent={setConsent} notice={notice} onBegin={beginAssessment} memberAccess={memberAccess} setMemberAccess={setMemberAccess} onOpenProgress={openProgress} busy={busy} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} />}
 
       {stage === 'assessment' && <Assessment grouped={grouped} answers={answers} onAnswer={answerQuestion} activeSection={activeSection} setActiveSection={setActiveSection} notice={notice} onSubmit={preparePriorities} busy={busy} />}
@@ -233,7 +228,6 @@ function App() {
       {stage === 'progress' && canViewProgress && <ProgressDashboard history={visibleHistory} profile={profile} onRetake={startRetake} onViewReport={dashboard ? () => setStage('results') : null} onClose={() => setStage(memberAccess.begin ? 'assessment' : dashboard ? 'results' : 'welcome')} />}
       {stage === 'results' && dashboard && <Results dashboard={dashboard} onRestart={startRetake} onViewProgress={canViewProgress ? () => setStage('progress') : undefined} history={visibleHistory} resultsRef={resultsRef} billingStatus={billingStatus} setBillingStatus={setBillingStatus} returning={returning} />}
       {PAGES_MODE && dashboard && <HealthChat key={dashboard.user_id} dashboard={dashboard} answers={answers} open={chatOpen} setOpen={setChatOpen} />}
-      </div>
       <Footer />
     </div>
   );
