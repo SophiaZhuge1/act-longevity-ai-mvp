@@ -297,8 +297,12 @@ def wellness_profile(answers: dict) -> list[dict]:
             if answers.get(key) in ("Yes", "No")
         ]
         if details:
-            # Short sentences are easier to scan and listen to than one long list.
-            sentences = ["You reported " + "; ".join(details[i:i + 3]) + "." for i in range(0, len(details), 3)]
+            sentences = []
+            for i in range(0, len(details), 3):
+                group = details[i:i + 3]
+                phrase = group[0] if len(group) == 1 else ", ".join(group[:-1]) + " and " + group[-1]
+                opening = f"For {title.lower()}, you reported " if i == 0 else "You also reported "
+                sentences.append(opening + phrase + ".")
             sections.append({"title": title, "text": " ".join(sentences)})
     return sections
 

@@ -298,21 +298,62 @@ function Results({ dashboard, onRestart, onViewProgress, history, resultsRef, bi
   const premium = PAGES_MODE ? dashboard : billingStatus?.premium;
   const movementVideos = (premium?.videos || []).filter((video) => video.category !== 'Food');
   const foodVideos = (premium?.videos || []).filter((video) => video.category === 'Food');
-  const sortedScores = [...scoreMeta].sort((a, b) => dashboard.scores[a[0]] - dashboard.scores[b[0]]);
   const chosen = dashboard.selected_priorities || [];
-  useEffect(() => () => window.speechSynthesis?.cancel(), []);
-  function speak() { if (!('speechSynthesis' in window)) return; if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; } const details = (dashboard.wellness_profile || []).map(({ title, text }) => `${title}. ${text}`).join(' '); const utterance = new SpeechSynthesisUtterance(`Hello ${dashboard.profile.name}. Here is your wellness summary. ${dashboard.persona} ${details}`); utterance.rate = 0.86; utterance.pitch = 1.02; utterance.onend = () => setSpeaking(false); utterance.onerror = () => setSpeaking(false); setSpeaking(true); window.speechSynthesis.speak(utterance); }
+  const speechRun = useRef(0);
+  const summaryParagraphs = [
+    dashboard.persona,
+    ...(dashboard.wellness_profile || []).map(({ text }) => text),
+    chosen.length ? `Your chosen priorities are ${new Intl.ListFormat('en-GB').format(chosen.map(({ title }) => title))}.` : '',
+    'This summary reflects your answers and does not give a diagnosis.',
+  ].filter(Boolean);
+
+  useEffect(() => () => {
+    speechRun.current += 1;
+    window.speechSynthesis?.cancel();
+  }, [dashboard.user_id]);
+
+  function speak() {
+    const speech = window.speechSynthesis;
+    if (!speech) return;
+    const run = ++speechRun.current;
+    speech.cancel();
+    if (speaking) {
+      setSpeaking(false);
+      return;
+    }
+
+    // Queue short passages so long reports can play on browsers that truncate speech.
+    const passages = summaryParagraphs.flatMap(text => text.match(/[^.!?]+[.!?]*/g) || [text]);
+    function readNext(index) {
+      if (run !== speechRun.current) return;
+      if (index >= passages.length) {
+        setSpeaking(false);
+        return;
+      }
+      const utterance = new SpeechSynthesisUtterance(passages[index]);
+      utterance.rate = 0.86;
+      utterance.onend = () => readNext(index + 1);
+      utterance.onerror = () => {
+        if (run === speechRun.current) setSpeaking(false);
+      };
+      speech.speak(utterance);
+    }
+    setSpeaking(true);
+    readNext(0);
+  }
   return <main className="results-page" ref={resultsRef} tabIndex="-1">
     <section className="results-heading"><div><p className="eyebrow">Your wellness picture</p><h1>{dashboard.profile.name}’s wellness report</h1><p>Higher scores mean fewer needs were reported.</p></div><div className="results-actions"><ProgressButton onClick={onViewProgress} /><ProgressButton onClick={onRestart} label="Take another check" /></div></section>
     <section className="result-score-row">{scoreMeta.map(([key, label, Icon, colour]) => <div className={`result-score ${colour}`} key={key}><Icon /><span>{label}</span><strong>{dashboard.scores[key]}</strong><small>/100</small></div>)}</section>
-    <section className="results-overview"><article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article><article className="summary-card"><p className="eyebrow">Your personal summary</p><h2>{summaryHeadline(dashboard.scores)}</h2><p>{dashboard.persona}</p><div className="priority-list">{chosen.length ? chosen.map((item, index) => <div key={item.id}><span>{index + 1}</span><p><strong>{item.title}</strong><small>Your choice</small></p></div>) : sortedScores.slice(0, 3).map(([key, label], index) => <div key={key}><span>{index + 1}</span><p><strong>{label}</strong><small>{dashboard.scores[key]} / 100</small></p></div>)}</div><button className="listen-button" type="button" onClick={speak}>{speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my summary'}</button></article></section>
-    {!!dashboard.wellness_profile?.length && <section className="wellness-profile" aria-labelledby="health-profile-title">
-      <h2 id="health-profile-title">Your health profile</h2>
-      <p>This summary reflects what you reported in this check. It is a wellness overview and does not give a diagnosis.</p>
-      <div className="wellness-profile-grid">{dashboard.wellness_profile.map(({ title, text }) => (
-        <article key={title}><h3>{title}</h3><p>{text}</p></article>
-      ))}</div>
-    </section>}
+    <section className="results-overview" aria-labelledby="wellness-summary-title">
+      <article className="radar-card"><Radar scores={dashboard.scores} /><p><i /> Your current wellness scores</p></article>
+      <article className="summary-card">
+        <h2 id="wellness-summary-title">Your wellness summary</h2>
+        {'speechSynthesis' in window && <button className="listen-button" type="button" onClick={speak}>
+          {speaking ? <Pause /> : <Volume2 />} {speaking ? 'Stop reading' : 'Listen to my summary'}
+        </button>}
+        {summaryParagraphs.map((text, index) => <p key={index}>{text}</p>)}
+      </article>
+    </section>
     {onViewProgress && history.length > 1 && <ProgressPreview history={history} onViewProgress={onViewProgress} />}
     <ClinicalRiskSummary risks={dashboard.clinical_risks} />
     {!PAGES_MODE && <Membership key={dashboard.user_id} report={dashboard} status={billingStatus} setStatus={setBillingStatus} returning={returning} />}
@@ -382,7 +423,6 @@ function TrendChart({ history }) {
 function formatDate(value) { return value ? new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(value)) : 'Date unavailable'; }
 function shortDate(value) { return value ? new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(new Date(value)) : ''; }
 
-function summaryHeadline(scores) { const values = scoreMeta.map(([key]) => scores[key]); const average = values.reduce((total, score) => total + score, 0) / values.length; if (average >= 85) return 'Your overall wellness picture is strong.'; if (average >= 65) return 'You are doing well, with a few useful opportunities.'; if (average >= 40) return 'Some coordinated support could make daily life easier.'; return 'Timely support in a few areas could make a meaningful difference.'; }
 function ContentHeading({ eyebrow, title, copy }) { return <header className="content-heading"><div><p className="eyebrow">{eyebrow}</p><h2>{title}</h2></div><p>{copy}</p></header>; }
 function ClinicalRiskSummary({ risks = [] }) { const significant = risks.filter((item) => item.significant); if (!significant.length) return null; return <section className="clinical-alert"><header><span><HeartPulse /></span><div><p className="eyebrow">Please address these first</p><h2>Important health points</h2><p>These findings are not a diagnosis, but they deserve timely professional advice.</p></div></header><div>{significant.map((item) => <article key={item.title}><strong>{item.title}</strong><p>{item.body}</p></article>)}</div></section>; }
 function Recommendation({ item, index }) { return <article className={item.type === 'clinical' ? 'recommendation-card clinical' : 'recommendation-card'}><div><ResourceIcon type={item.type} /><small>{item.type === 'clinical' ? 'Discuss first' : item.type || 'Your plan'}</small></div><h3>{item.title}</h3><p>{item.body}</p>{index === 0 && <span className="first-step">Suggested first step</span>}</article>; }
